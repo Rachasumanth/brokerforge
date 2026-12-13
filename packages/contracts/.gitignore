@@ -1,0 +1,9 @@
+node_modules/
+dist/
+cache/
+artifacts/
+typechain-types/
+.env
+.env.contracts
+.hardhat-node.pid
+.hardhat-node.log
