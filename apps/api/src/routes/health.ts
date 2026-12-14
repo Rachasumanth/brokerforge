@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { query } from '@brokerforge/db';
-import { getLlmHealth } from '../services/aiBroker.js';
+import { getLlmHealth, getLlmRouter } from '../services/aiBroker.js';
 import { getEvmHealthStatus } from '../services/settlement.js';
 
 export async function registerHealthRoutes(app: FastifyInstance): Promise<void> {
@@ -38,7 +38,7 @@ export async function registerHealthRoutes(app: FastifyInstance): Promise<void> 
       postgres: postgresStatus,
       llm: {
         healthyRemoteProviders: healthyRemoteLlmCount,
-        fallbackAvailable: true,
+        fallbackAvailable: Boolean(getLlmRouter().getFallbackProvider()),
         providers: llmProviders,
       },
       evm: evmStatus,

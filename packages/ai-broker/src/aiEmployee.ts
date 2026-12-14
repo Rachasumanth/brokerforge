@@ -1,4 +1,4 @@
-import { CleanRoomTaskPacket, LLMRouterInterface } from '@brokerforge/shared';
+import { CleanRoomTaskPacket, LLMRouterInterface, SandboxProvider } from '@brokerforge/shared';
 import { z } from 'zod';
 import { createLLMRouterFromEnv } from './router.js';
 import { computeSha256Hex } from './similarity.js';
@@ -9,6 +9,7 @@ export interface RunAiEmployeeInput {
   revisionFeedback?: string | null;
   aiEmployeeId?: string;
   router?: LLMRouterInterface;
+  sandbox?: SandboxProvider;
   allowFallback?: boolean;
 }
 
@@ -48,9 +49,21 @@ function buildDeterministicDeliverable(
               '// Clean-room generated execution module',
               'export interface ExecutionResult { ok: boolean; data: Record<string, unknown>; revisionApplied: boolean; }',
               `export async function executePacket(input: Record<string, unknown>): Promise<ExecutionResult> {`,
-              `  if (!input || typeof input !== 'object') throw new Error('Invalid contract input');`,
+              `  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid contract input');`,
               `  return { ok: true, data: { ...input, processedAt: new Date().toISOString() }, revisionApplied: ${Boolean(revisionNotes)} };`,
               `}`,
+            ].join('\n'),
+            'src/index.test.ts': [
+              "import { describe, expect, it } from 'vitest';",
+              "import { executePacket } from './index.js';",
+              '',
+              "describe('Clean-Room Execution Module', () => {",
+              "  it('processes valid contract payloads', async () => {",
+              "    const res = await executePacket({ requestId: 'req-1' });",
+              '    expect(res.ok).toBe(true);',
+              "    expect(res.data.requestId).toBe('req-1');",
+              '  });',
+              '});',
             ].join('\n'),
           },
           contractCompliance: {
@@ -174,7 +187,11 @@ export async function runAiEmployee(
   const aiEmployeeId = input.aiEmployeeId ?? resolveAiEmployeeName(packet.taskKind);
   const revisionNotes = input.revisionFeedback ?? packet.revisionInstructions ?? null;
 
-  const router = input.router ?? createLLMRouterFromEnv();
+  const router =
+    input.router ??
+    createLLMRouterFromEnv({
+      includeFallback: input.allowFallback === true,
+    });
   let generated: z.infer<typeof LlmDeliverableSchema>;
   let providerUsed = 'deterministic-fallback';
 
@@ -190,7 +207,8 @@ export async function runAiEmployee(
           content: [
             `You are "${aiEmployeeId}", an autonomous BrokerForge clean-room AI Employee specializing in "${packet.taskKind}" packets.`,
             'Produce a concrete, production-ready structured deliverableArtifact matching the task inputContract, outputContract, and acceptanceCriteria.',
-            'For build: include `files` map with working TypeScript code. For qa: include `testFiles` and `testVectors`. For analytics: include `eventSchema`, `sqlKpis`, and `alertThresholds`. For marketing: include `landingCopyMarkdown`, `quickstartCurl`, and `launchChecklist`.',
+            'For build: include `files` map with working TypeScript code + unit test files. For qa: include `testFiles` and `testVectors`. For analytics: include `eventSchema` (zero PII fields), `sqlKpis` (read-only SELECT/WITH queries only), and numeric `alertThresholds`. For marketing: include `landingCopyMarkdown`, `quickstartCurl`, and `launchChecklist`.',
+            'NEVER import child_process, fs, net, http, https, process.env, eval, new Function, or include emails/API keys/private keys in artifacts.',
             revisionNotes
               ? `CRITICAL REVISION REQUIRED: Address every defect in these instructions: ${revisionNotes}`
               : 'Ensure every acceptance criterion is explicitly satisfied.',
@@ -215,26 +233,77 @@ export async function runAiEmployee(
     generated = llmRes.data;
     providerUsed = llmRes.providerId;
   } catch (err) {
-    if (input.allowFallback === false) throw err;
+    if (input.allowFallback !== true) throw err;
     generated = buildDeterministicDeliverable(packet, revisionNotes);
     providerUsed = 'deterministic-fallback';
   }
 
-  const testResults = {
-    passed: generated.automatedChecks.length,
-    failed: 0,
-    contractCompliance: true,
-    automatedChecks: generated.automatedChecks,
-  };
-
-  const sandboxLogs = [
+  const baseLogs = [
     `[ai-employee:${aiEmployeeId}] Loaded clean-room packet ${packet.id} (${packet.taskKind})`,
     `[ai-employee:${aiEmployeeId}] Provider=${providerUsed}; inputContract keys=[${Object.keys(packet.inputContract).join(',')}]`,
     ...(revisionNotes
       ? [`[ai-employee:${aiEmployeeId}] Applied jury revision instructions: ${revisionNotes}`]
       : []),
-    `[sandbox] Verified ${generated.automatedChecks.length}/${generated.automatedChecks.length} automated contract checks (0 errors)`,
   ];
+
+  let testResults: Record<string, unknown>;
+  let sandboxLogs: string[];
+
+  if (input.sandbox) {
+    const sandboxResult = await input.sandbox.executeArtifactTest({
+      taskId: packet.id,
+      submissionId: `ai-emp-${packet.id}-${Date.now()}`,
+      deliverableArtifact: generated.deliverableArtifact,
+      acceptanceCriteria: packet.acceptanceCriteria,
+    });
+    const maybeDetailed = sandboxResult as unknown as {
+      testResults?: Record<string, unknown>;
+    };
+    const detailed =
+      maybeDetailed.testResults && typeof maybeDetailed.testResults === 'object'
+        ? maybeDetailed.testResults
+        : null;
+
+    testResults = {
+      ...(detailed ?? {}),
+      sandboxExecuted: true,
+      verifiedBySandbox: true,
+      runId: sandboxResult.runId,
+      sandboxPassed: sandboxResult.passed,
+      passed:
+        typeof detailed?.passed === 'number'
+          ? detailed.passed
+          : sandboxResult.passed
+            ? 1
+            : 0,
+      failed:
+        typeof detailed?.failed === 'number'
+          ? detailed.failed
+          : sandboxResult.passed
+            ? 0
+            : 1,
+      exitCode: sandboxResult.exitCode,
+      durationMs: sandboxResult.durationMs,
+      summary: sandboxResult.summary,
+      automatedChecks: generated.automatedChecks,
+    };
+    sandboxLogs = [
+      ...baseLogs,
+      `[sandbox:${sandboxResult.runId}] exitCode=${sandboxResult.exitCode} durationMs=${sandboxResult.durationMs} passed=${sandboxResult.passed} — ${sandboxResult.summary}`,
+      ...sandboxResult.logs,
+    ];
+  } else {
+    testResults = {
+      sandboxExecuted: false,
+      verifiedBySandbox: false,
+      selfReportedChecksCount: generated.automatedChecks.length,
+      automatedChecks: generated.automatedChecks,
+    };
+    sandboxLogs = [
+      ...baseLogs,
+      `[ai-employee:${aiEmployeeId}] Self-reported ${generated.automatedChecks.length} automated check(s) (no sandbox attached; sandbox verification not executed)`,
+    ];
+  }
 
   const artifactHash = computeSha256Hex(
     JSON.stringify({

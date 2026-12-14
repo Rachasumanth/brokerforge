@@ -52,6 +52,19 @@ export function formatErrorResponse(err: unknown): {
   }
 
   const msg = err instanceof Error ? err.message : String(err);
+  if (
+    (err instanceof Error && err.name === 'LLMProviderError') ||
+    msg.includes('All LLM providers failed')
+  ) {
+    return {
+      statusCode: 503,
+      body: {
+        error: msg,
+        code: 'LLM_UNAVAILABLE',
+        statusCode: 503,
+      },
+    };
+  }
   if (msg.includes('Insufficient CREDITS') || msg.includes('Insufficient USDC')) {
     return {
       statusCode: 402,

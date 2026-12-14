@@ -11,7 +11,7 @@ import {
   runAiEmployee,
   synthesizeJuryFeedback,
   VaultIdeaCorpusItem,
-  computeTextEmbedding64,
+  computeTextEmbedding128,
 } from './index.js';
 import { z } from 'zod';
 
@@ -56,7 +56,7 @@ async function main() {
       redactedSummary:
         'Drop-in webhook ingress proxy with HMAC verification and PII-masked staging replay.',
       domain: 'devtools',
-      embedding: computeTextEmbedding64(vaultIdeaText),
+      embedding: computeTextEmbedding128(vaultIdeaText),
     },
   ];
 
@@ -113,7 +113,7 @@ async function main() {
         blindMatchLock: false,
         exclusiveBuyerId: null,
         priorityHash: '0x1234567890abcdef1234567890abcdef',
-        embedding: computeTextEmbedding64('PostgreSQL Lock-Queue Dry-Run Simulator DDL migrations'),
+        embedding: computeTextEmbedding128('PostgreSQL Lock-Queue Dry-Run Simulator DDL migrations'),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       },
@@ -148,8 +148,10 @@ async function main() {
     decomposed.packets[0];
   const aiExec = await runAiEmployee({ packet: aiPacket, router });
   console.log(
-    `[runAiEmployee] provider=${aiExec.providerUsed} taskKind=${aiPacket.taskKind} checksPassed=${
-      (aiExec.testResults as { passed?: number }).passed
+    `[runAiEmployee] provider=${aiExec.providerUsed} taskKind=${aiPacket.taskKind} checksReported=${
+      (aiExec.testResults as { passed?: number; selfReportedChecksCount?: number }).passed ??
+      (aiExec.testResults as { selfReportedChecksCount?: number }).selfReportedChecksCount ??
+      0
     }`
   );
 

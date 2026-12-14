@@ -5,10 +5,10 @@ import {
   VaultIdea,
 } from '@brokerforge/shared';
 import { z } from 'zod';
-import { createLLMRouterFromEnv } from './router.js';
+import { createLLMRouterFromEnv, LLMRouter } from './router.js';
 import {
   computeCombinedTextSimilarity,
-  computeTextEmbedding64,
+  computeTextEmbedding128,
   tokenizeNormalized,
 } from './similarity.js';
 
@@ -43,6 +43,7 @@ export interface AuditIdeaInput {
   };
   existingIdeas?: VaultIdeaCorpusItem[];
   precomputedSimilarities?: PrecomputedSimilarityItem[];
+  candidateEmbedding?: number[];
   router?: LLMRouterInterface;
   allowFallback?: boolean;
 }
@@ -196,9 +197,31 @@ function buildDeterministicAudit(
 export async function auditIdea(input: AuditIdeaInput): Promise<IdeaAuditResult> {
   const { idea } = input;
   const antiSpam = evaluateAntiSpam(idea);
+  const router =
+    input.router ??
+    createLLMRouterFromEnv({
+      includeFallback: input.allowFallback !== false,
+    });
 
   const candidateText = `${idea.title} ${idea.problemStatement} ${idea.fullDescription}`;
-  const candidateEmbedding = computeTextEmbedding64(candidateText);
+  let candidateEmbedding: number[];
+  if (input.candidateEmbedding && input.candidateEmbedding.length > 0) {
+    candidateEmbedding = input.candidateEmbedding;
+  } else if (!antiSpam.passed) {
+    candidateEmbedding = computeTextEmbedding128(candidateText);
+  } else {
+    const maybeEmbedder = router as Partial<LLMRouter>;
+    if (typeof maybeEmbedder.embedText === 'function') {
+      try {
+        candidateEmbedding = await maybeEmbedder.embedText(candidateText);
+      } catch (err) {
+        if (input.allowFallback === false) throw err;
+        candidateEmbedding = computeTextEmbedding128(candidateText);
+      }
+    } else {
+      candidateEmbedding = computeTextEmbedding128(candidateText);
+    }
+  }
 
   const simById = new Map<
     string,
@@ -250,7 +273,6 @@ export async function auditIdea(input: AuditIdeaInput): Promise<IdeaAuditResult>
   if (!antiSpam.passed || maxSimilarityScore >= 0.85) {
     auditData = buildDeterministicAudit(idea, antiSpam, maxSimilarityScore, closestExistingIdeaId);
   } else {
-    const router = input.router ?? createLLMRouterFromEnv();
     const closestSummaries = rankedClosest.slice(0, 3).map((item) => ({
       ideaId: item.ideaId,
       domain: item.domain ?? 'unknown',

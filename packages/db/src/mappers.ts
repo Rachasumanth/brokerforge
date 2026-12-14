@@ -3,6 +3,10 @@ import {
   ActorPublic,
   ActorRecord,
   ActorRole,
+  BrokerChat,
+  BrokerChatMessage,
+  ChatAttachmentMeta,
+  ChatReference,
   CreditsLedgerEntry,
   DesiredAssetType,
   ExecutionMode,
@@ -253,5 +257,43 @@ export function mapProvenanceCertificate(row: Record<string, unknown>): Provenan
     contractAddress: row.contract_address ? String(row.contract_address) : null,
     txHash: row.tx_hash ? String(row.tx_hash) : null,
     issuedAt: toIso(row.issued_at),
+  };
+}
+
+export function mapBrokerChat(row: Record<string, unknown>): BrokerChat {
+  return {
+    id: String(row.id),
+    actorId: String(row.actor_id),
+    title: String(row.title),
+    pinned: Boolean(row.pinned),
+    shareToken: row.share_token ? String(row.share_token) : null,
+    messageCount:
+      row.message_count === undefined || row.message_count === null
+        ? undefined
+        : toNum(row.message_count, 0),
+    lastMessagePreview:
+      row.last_message_preview === undefined || row.last_message_preview === null
+        ? undefined
+        : String(row.last_message_preview),
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+}
+
+export function mapBrokerChatMessage(row: Record<string, unknown>): BrokerChatMessage {
+  return {
+    id: String(row.id),
+    chatId: String(row.chat_id),
+    seq: toNum(row.seq, 1),
+    role: row.role as 'user' | 'assistant',
+    content: String(row.content),
+    providerUsed: row.provider_used ? String(row.provider_used) : null,
+    intent: row.intent ? String(row.intent) : null,
+    attachments: Array.isArray(row.attachments) ? (row.attachments as ChatAttachmentMeta[]) : [],
+    references: Array.isArray(row.references_json) ? (row.references_json as ChatReference[]) : [],
+    payload: (row.payload as Record<string, unknown>) ?? {},
+    feedback: (row.feedback as 'up' | 'down' | null) ?? null,
+    editedAt: row.edited_at ? toIso(row.edited_at) : null,
+    createdAt: toIso(row.created_at),
   };
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   LEVEL_MIN_XP,
@@ -12,16 +12,21 @@ import {
   type TaskSubmission,
 } from '@brokerforge/shared';
 import {
+  AlertTriangle,
   ArrowRight,
   Award,
   CheckCircle2,
+  FileUp,
   GitPullRequest,
+  RotateCcw,
   Scale,
   Sparkles,
   ThumbsDown,
   ThumbsUp,
+  XCircle,
 } from 'lucide-react';
 import { useApp } from '@/components/AppContext';
+import { ArtifactFilesViewer } from '@/components/ArtifactFilesViewer';
 import { api, CastJuryVoteResponse, JuryQueueItem, JuryQueueResponse } from '@/lib/api';
 import {
   Badge,
@@ -64,9 +69,17 @@ export default function JuryAndOssPage() {
   const jurorAuth = getAuthForActor(effectiveJuror?.id);
 
   const [tab, setTab] = useState<'jury' | 'oss'>('jury');
+  const [queueStatusFilter, setQueueStatusFilter] = useState<
+    'pending' | 'all' | 'approved' | 'revision_requested'
+  >('pending');
+  const [ossStatusFilter, setOssStatusFilter] = useState<
+    'all' | 'open' | 'claimed' | 'merged' | 'rejected'
+  >('all');
   const [queueItems, setQueueItems] = useState<JuryQueueItem[]>([]);
   const [repositories, setRepositories] = useState<OssRepository[]>([]);
   const [tickets, setTickets] = useState<OssTicket[]>([]);
+  const patchUploadRef = useRef<HTMLInputElement | null>(null);
+  const [patchUploadTargetId, setPatchUploadTargetId] = useState<string | null>(null);
 
   // Vote state
   const [activeSubmissionId, setActiveSubmissionId] = useState<string>('');
@@ -83,10 +96,28 @@ export default function JuryAndOssPage() {
 
   // OSS state
   const [prUrls, setPrUrls] = useState<Record<string, string>>({});
+  const [patchContents, setPatchContents] = useState<Record<string, string>>({});
+  const [ossSummaries, setOssSummaries] = useState<Record<string, string>>({});
+  const [ossFeedbackByTicketId, setOssFeedbackByTicketId] = useState<
+    Record<
+      string,
+      {
+        approved: boolean;
+        notes: string;
+        checkedCriteria?: string[];
+        providerUsed?: string;
+      }
+    >
+  >({});
   const [ossBusyId, setOssBusyId] = useState<string | null>(null);
 
   const [loading, setLoading] = useState<boolean>(true);
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{
+    tone: 'emerald' | 'amber' | 'rose';
+    message: string;
+    checkedCriteria?: string[];
+    providerUsed?: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadJuryAndOss = useCallback(async () => {
@@ -95,7 +126,7 @@ export default function JuryAndOssPage() {
     try {
       const scopedAuth = getAuthForActor(effectiveJuror.id);
       const [juryRes, ossRes] = await Promise.all([
-        api.getJuryQueue(scopedAuth),
+        api.getJuryQueue(scopedAuth, queueStatusFilter),
         api.getOssTickets(scopedAuth),
       ]);
       const items = normalizeJuryItems(juryRes);
@@ -112,12 +143,13 @@ export default function JuryAndOssPage() {
     } finally {
       setLoading(false);
     }
-  }, [effectiveJuror?.id, getAuthForActor]);
+  }, [effectiveJuror?.id, getAuthForActor, queueStatusFilter]);
 
   useEffect(() => {
     setBanner(null);
     setError(null);
     setLastConsensusResult(null);
+    setOssFeedbackByTicketId({});
   }, [effectiveJuror?.id]);
 
   useEffect(() => {
@@ -169,7 +201,10 @@ export default function JuryAndOssPage() {
         setLastConsensusResult(res);
       }
       await Promise.all([loadJuryAndOss(), refreshActors()]);
-      setBanner(`${xpNote}. ${consensusNote}`);
+      setBanner({
+        tone: res.quorumReached && res.consensus && !res.consensus.passed ? 'amber' : 'emerald',
+        message: `${xpNote}. ${consensusNote}`,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit jury vote');
     } finally {
@@ -184,7 +219,11 @@ export default function JuryAndOssPage() {
     setBanner(null);
     try {
       await api.claimOssTicket(ticketId, jurorAuth);
-      setBanner('Claimed AI-managed OSS starter ticket. Submit your PR link to earn XP!');
+      setBanner({
+        tone: 'emerald',
+        message:
+          'Claimed AI-managed OSS starter ticket. Enter a real GitHub PR URL or paste a patch/diff with a summary to earn XP.',
+      });
       await loadJuryAndOss();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to claim OSS ticket');
@@ -193,30 +232,103 @@ export default function JuryAndOssPage() {
     }
   };
 
-  const handleSubmitTicket = async (ticketId: string) => {
+  const handleReleaseTicket = async (ticketId: string) => {
     if (!effectiveJuror?.id) return;
     setOssBusyId(ticketId);
     setError(null);
     setBanner(null);
-    const prUrl =
-      prUrls[ticketId]?.trim() ||
-      `https://github.com/brokerforge/oss-proving-ground/pull/${Math.floor(100 + Math.random() * 900)}`;
+    try {
+      await api.releaseOssTicket(ticketId, jurorAuth);
+      setBanner({
+        tone: 'amber',
+        message: 'Released OSS ticket back into open proving ground pool.',
+      });
+      await loadJuryAndOss();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to release OSS ticket');
+    } finally {
+      setOssBusyId(null);
+    }
+  };
+
+  const handleSubmitTicket = async (ticketId: string) => {
+    if (!effectiveJuror?.id) return;
+    const prUrl = (prUrls[ticketId] ?? '').trim();
+    const patchContent = (patchContents[ticketId] ?? '').trim();
+    const summary = (ossSummaries[ticketId] ?? '').trim();
+
+    if (!prUrl && !patchContent) {
+      setError('Provide a real GitHub PR URL or paste a code patch/diff before submitting.');
+      return;
+    }
+    if (prUrl) {
+      try {
+        const parsed = new URL(prUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          setError('GitHub PR URL must begin with https:// or http://');
+          return;
+        }
+      } catch {
+        setError('GitHub PR URL must be a valid URL (e.g. https://github.com/owner/repo/pull/42).');
+        return;
+      }
+    }
+    if (patchContent && patchContent.length < 15) {
+      setError('Code patch/diff must be at least 15 characters when provided.');
+      return;
+    }
+    if (summary.length < 10) {
+      setError('Implementation summary must be at least 10 characters.');
+      return;
+    }
+
+    setOssBusyId(ticketId);
+    setError(null);
+    setBanner(null);
     try {
       const res = await api.submitOssTicket(
         ticketId,
         {
           actorId: effectiveJuror.id,
-          submissionPrUrl: prUrl,
-          notes: 'All unit checks and clean-room lint gates verified.',
+          ...(prUrl ? { submissionPrUrl: prUrl } : {}),
+          ...(patchContent ? { patchContent } : {}),
+          summary,
         },
         jurorAuth
       );
       await Promise.all([loadJuryAndOss(), refreshActors()]);
-      setBanner(
-        `AI Maintainer merged PR! +${res.xpAwarded ?? res.ticket.xpReward} XP awarded${
-          res.leveledUp ? ' — PROMOTED TO L2 (Paid Uber Tasks Unlocked!)' : '.'
-        }`
-      );
+      const reviewNotes =
+        res.aiReviewNotes ||
+        res.ticket.aiReviewNotes ||
+        (res.approved
+          ? 'AI Maintainer approved and merged submission.'
+          : 'AI Maintainer rejected submission — revise patch or PR and resubmit.');
+      setOssFeedbackByTicketId((prev) => ({
+        ...prev,
+        [ticketId]: {
+          approved: res.approved,
+          notes: reviewNotes,
+          checkedCriteria: res.checkedCriteria,
+          providerUsed: res.providerUsed,
+        },
+      }));
+      if (res.approved) {
+        setBanner({
+          tone: 'emerald',
+          message: `AI Maintainer merged submission! +${res.xpAwarded ?? res.ticket.xpReward} XP awarded${
+            res.leveledUp ? ' — PROMOTED TO L2 (Paid Tasks Unlocked!)' : '.'
+          }`,
+          checkedCriteria: res.checkedCriteria,
+          providerUsed: res.providerUsed,
+        });
+      } else {
+        setBanner({
+          tone: 'rose',
+          message: `AI Maintainer rejected submission (not merged): ${reviewNotes}`,
+          checkedCriteria: res.checkedCriteria,
+          providerUsed: res.providerUsed,
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit OSS PR');
     } finally {
@@ -260,15 +372,41 @@ export default function JuryAndOssPage() {
       <ErrorBanner error={error} onRetry={loadJuryAndOss} />
 
       {banner && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-400/50 bg-emerald-50/70 px-5 py-4 text-xs text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200">
-          <div className="flex items-center gap-3">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
-            <span className="leading-relaxed">{banner}</span>
+        <div
+          className={cn(
+            'flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-5 py-4 text-xs',
+            banner.tone === 'rose'
+              ? 'border-rose-400/50 bg-rose-50/70 text-rose-900 dark:border-rose-500/30 dark:bg-rose-950/30 dark:text-rose-200'
+              : banner.tone === 'amber'
+                ? 'border-amber-400/50 bg-amber-50/70 text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200'
+                : 'border-emerald-400/50 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200'
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            {banner.tone === 'rose' ? (
+              <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+            ) : banner.tone === 'amber' ? (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+            ) : (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+            )}
+            <div className="min-w-0 space-y-1">
+              <div className="leading-relaxed">{banner.message}</div>
+              {(banner.providerUsed || (banner.checkedCriteria && banner.checkedCriteria.length > 0)) && (
+                <div className="font-mono text-[11px] opacity-80">
+                  {banner.providerUsed ? `Reviewer: ${banner.providerUsed}` : ''}
+                  {banner.providerUsed && banner.checkedCriteria?.length ? ' · ' : ''}
+                  {banner.checkedCriteria?.length
+                    ? `Checked criteria: ${banner.checkedCriteria.join(' | ')}`
+                    : ''}
+                </div>
+              )}
+            </div>
           </div>
-          {levelNum >= 2 && (
+          {banner.tone === 'emerald' && levelNum >= 2 && (
             <Link
               href="/worker"
-              className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 underline dark:text-emerald-300"
+              className="inline-flex shrink-0 items-center gap-1.5 font-semibold text-emerald-700 underline dark:text-emerald-300"
             >
               <span>Claim L2+ Paid Tasks</span>
               <ArrowRight className="h-3.5 w-3.5" />
@@ -310,34 +448,81 @@ export default function JuryAndOssPage() {
       </MetricStrip>
 
       {/* Calm Segmented Tab Switch */}
-      <div className="flex flex-wrap items-center gap-3 border-b border-zinc-200/80 pb-5 dark:border-zinc-800/80">
-        <button
-          type="button"
-          onClick={() => setTab('jury')}
-          className={cn(
-            'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition',
-            tab === 'jury'
-              ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-              : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300'
-          )}
-        >
-          <Scale className="h-3.5 w-3.5" />
-          <span>(a) Jury Verification Queue ({queueItems.length})</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('oss')}
-          className={cn(
-            'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition',
-            tab === 'oss'
-              ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-              : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300'
-          )}
-        >
-          <GitPullRequest className="h-3.5 w-3.5" />
-          <span>(b) AI-Managed OSS Proving Ground ({tickets.length})</span>
-        </button>
-        {loading && <LoadingInline />}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200/80 pb-5 dark:border-zinc-800/80">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setTab('jury')}
+            className={cn(
+              'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition',
+              tab === 'jury'
+                ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300'
+            )}
+          >
+            <Scale className="h-3.5 w-3.5" />
+            <span>(a) Jury Verification Queue ({queueItems.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('oss')}
+            className={cn(
+              'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold transition',
+              tab === 'oss'
+                ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                : 'border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300'
+            )}
+          >
+            <GitPullRequest className="h-3.5 w-3.5" />
+            <span>(b) AI-Managed OSS Proving Ground ({tickets.length})</span>
+          </button>
+          {loading && <LoadingInline />}
+        </div>
+
+        {tab === 'jury' ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'pending', label: 'Needs Review' },
+                { id: 'all', label: 'All History' },
+                { id: 'approved', label: 'Approved' },
+                { id: 'revision_requested', label: 'Revisions' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setQueueStatusFilter(f.id)}
+                className={cn(
+                  'rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition',
+                  queueStatusFilter === f.id
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                    : 'border border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(['all', 'open', 'claimed', 'merged', 'rejected'] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setOssStatusFilter(f)}
+                className={cn(
+                  'rounded-lg px-2.5 py-1.5 font-mono text-[11px] uppercase transition',
+                  ossStatusFilter === f
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                    : 'border border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                )}
+              >
+                {f}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Quorum Verdict Card */}
@@ -437,9 +622,9 @@ export default function JuryAndOssPage() {
                         <div className="space-y-4">
                           <div className="space-y-1.5">
                             <div className="font-mono text-[10px] uppercase text-zinc-500">
-                              Deliverable Artifact
+                              Deliverable Files &amp; Artifact
                             </div>
-                            <JsonBlock data={sub.deliverableArtifact} maxHeight="max-h-48" />
+                            <ArtifactFilesViewer artifact={sub.deliverableArtifact} />
                           </div>
                           <div className="space-y-1.5">
                             <div className="font-mono text-[10px] uppercase text-zinc-500">
@@ -689,20 +874,32 @@ export default function JuryAndOssPage() {
           <Card>
             <CardHeader
               title="Open-Source Starter Bounties (Level-1 XP Proving Ground)"
-              subtitle="Claim an AI-maintained ticket, submit a PR URL, and earn XP to cross 100 XP (L2 unlock)."
+              subtitle="Claim an AI-maintained ticket, submit a real GitHub PR URL and/or code patch + summary for AI Maintainer review, and earn XP to cross 100 XP (L2 unlock)."
             />
             <div className="divide-y divide-zinc-200/80 px-6 dark:divide-zinc-800/80">
-              {tickets.length === 0 ? (
+              {tickets.filter((t) => ossStatusFilter === 'all' || t.status === ossStatusFilter).length ===
+              0 ? (
                 <div className="py-6">
                   <EmptyState
-                    title="No OSS tickets available"
-                    description="Check DB seed status or refresh from API."
+                    title="No OSS tickets match filter"
+                    description="Switch ticket status filter or refresh from API."
                   />
                 </div>
               ) : (
-                tickets.map((t) => {
+                tickets
+                  .filter((t) => ossStatusFilter === 'all' || t.status === ossStatusFilter)
+                  .map((t) => {
                   const repo = repositories.find((r) => r.id === t.repoId);
                   const claimedByMe = t.claimedByActorId === effectiveJuror?.id;
+                  const feedback = ossFeedbackByTicketId[t.id];
+                  const reviewText = feedback?.notes ?? t.aiReviewNotes;
+                  const reviewApproved =
+                    feedback !== undefined ? feedback.approved : t.status === 'merged';
+                  const prVal = (prUrls[t.id] ?? '').trim();
+                  const patchVal = (patchContents[t.id] ?? '').trim();
+                  const summaryVal = (ossSummaries[t.id] ?? '').trim();
+                  const canSubmitTicket = Boolean(prVal || patchVal) && summaryVal.length >= 10;
+
                   return (
                     <div key={t.id} className="space-y-4 py-6">
                       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -714,9 +911,13 @@ export default function JuryAndOssPage() {
                               tone={
                                 t.status === 'merged'
                                   ? 'emerald'
-                                  : t.status === 'claimed'
-                                    ? 'blue'
-                                    : 'slate'
+                                  : t.status === 'rejected'
+                                    ? 'rose'
+                                    : t.status === 'submitted'
+                                      ? 'amber'
+                                      : t.status === 'claimed'
+                                        ? 'blue'
+                                        : 'slate'
                               }
                             >
                               {t.status.toUpperCase()}
@@ -747,10 +948,28 @@ export default function JuryAndOssPage() {
                         ))}
                       </ul>
 
-                      {t.aiReviewNotes && (
-                        <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 p-3.5 text-xs leading-relaxed text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/20 dark:text-emerald-200">
-                          <span className="font-semibold">AI Maintainer Review: </span>
-                          {t.aiReviewNotes}
+                      {reviewText && (
+                        <div
+                          className={cn(
+                            'space-y-1.5 rounded-xl border p-3.5 text-xs leading-relaxed',
+                            reviewApproved
+                              ? 'border-emerald-300 bg-emerald-50/50 text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/20 dark:text-emerald-200'
+                              : 'border-rose-300 bg-rose-50/60 text-rose-900 dark:border-rose-500/30 dark:bg-rose-950/20 dark:text-rose-200'
+                          )}
+                        >
+                          <div>
+                            <span className="font-semibold">
+                              {reviewApproved
+                                ? 'AI Maintainer Review (Merged): '
+                                : 'AI Maintainer Review (Changes Requested — Not Merged): '}
+                            </span>
+                            {reviewText}
+                          </div>
+                          {feedback?.checkedCriteria && feedback.checkedCriteria.length > 0 && (
+                            <div className="font-mono text-[11px] opacity-85">
+                              Criteria checked: {feedback.checkedCriteria.join(' | ')}
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -771,24 +990,103 @@ export default function JuryAndOssPage() {
                         )}
 
                         {t.status === 'claimed' && claimedByMe && (
-                          <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
-                            <input
-                              type="text"
-                              value={prUrls[t.id] ?? ''}
-                              onChange={(e) =>
-                                setPrUrls((prev) => ({ ...prev, [t.id]: e.target.value }))
-                              }
-                              placeholder="https://github.com/brokerforge/sdk-ts/pull/42"
-                              className={cn(FIELD_CLASS, 'min-w-0 flex-1 font-mono sm:min-w-[280px]')}
-                            />
-                            <button
-                              type="button"
-                              disabled={ossBusyId === t.id}
-                              onClick={() => handleSubmitTicket(t.id)}
-                              className="rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-                            >
-                              {ossBusyId === t.id ? 'AI Reviewing...' : 'Submit PR & Earn XP'}
-                            </button>
+                          <div className="w-full space-y-3 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-950/40">
+                            <div className="grid gap-3 md:grid-cols-2">
+                              <div className="space-y-1.5">
+                                <label className="block text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                                  GitHub PR URL (optional if pasting patch)
+                                </label>
+                                <input
+                                  type="url"
+                                  value={prUrls[t.id] ?? ''}
+                                  onChange={(e) =>
+                                    setPrUrls((prev) => ({ ...prev, [t.id]: e.target.value }))
+                                  }
+                                  placeholder="https://github.com/owner/repo/pull/42"
+                                  className={cn(FIELD_CLASS, 'font-mono text-xs')}
+                                />
+                              </div>
+
+                              <div className="space-y-1.5">
+                                <label className="block text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                                  Implementation Summary (required, min 10 chars)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={ossSummaries[t.id] ?? ''}
+                                  onChange={(e) =>
+                                    setOssSummaries((prev) => ({
+                                      ...prev,
+                                      [t.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Implemented boundary guard and added regression tests..."
+                                  className={FIELD_CLASS}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="block text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                                  Code Patch / Diff (optional if providing PR URL)
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPatchUploadTargetId(t.id);
+                                    patchUploadRef.current?.click();
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2 py-0.5 text-[10px] font-medium text-zinc-700 hover:bg-white dark:border-zinc-700 dark:text-zinc-300"
+                                >
+                                  <FileUp className="h-3 w-3" />
+                                  <span>Upload Patch / File</span>
+                                </button>
+                              </div>
+                              <textarea
+                                rows={4}
+                                value={patchContents[t.id] ?? ''}
+                                onChange={(e) =>
+                                  setPatchContents((prev) => ({
+                                    ...prev,
+                                    [t.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={`--- a/src/handler.ts\n+++ b/src/handler.ts\n@@ -1,3 +1,6 @@\n+export function verifyInput(v: string) {\n+  if (!v) throw new Error('invalid');\n+}`}
+                                className="w-full rounded-xl border border-zinc-200 bg-zinc-950 px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-zinc-100 placeholder:text-zinc-500 dark:border-zinc-800"
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {!prVal && !patchVal
+                                  ? 'Enter a GitHub PR URL or paste a code patch/diff.'
+                                  : summaryVal.length < 10
+                                    ? `Summary needs ${10 - summaryVal.length} more char${
+                                        10 - summaryVal.length === 1 ? '' : 's'
+                                      }.`
+                                    : 'Ready for live AI Maintainer review.'}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={ossBusyId === t.id}
+                                  onClick={() => handleReleaseTicket(t.id)}
+                                  className="inline-flex items-center gap-1 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  <span>Unclaim</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={ossBusyId === t.id || !canSubmitTicket}
+                                  onClick={() => handleSubmitTicket(t.id)}
+                                  className="rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {ossBusyId === t.id ? 'AI Reviewing...' : 'Submit for AI Maintainer Review'}
+                                </button>
+                              </div>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -798,6 +1096,20 @@ export default function JuryAndOssPage() {
               )}
             </div>
           </Card>
+
+          <input
+            ref={patchUploadRef}
+            type="file"
+            accept=".patch,.diff,.ts,.tsx,.js,.py,.txt,.md"
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (!f || !patchUploadTargetId) return;
+              const txt = await f.text();
+              setPatchContents((prev) => ({ ...prev, [patchUploadTargetId]: txt }));
+            }}
+            className="hidden"
+          />
         </div>
       )}
     </div>

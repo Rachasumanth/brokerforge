@@ -5,29 +5,25 @@ import type {
   ActorKind,
   ActorPublic,
   ActorRole,
-  E2ESimulationEvent,
   WorkerSpecialty,
 } from '@brokerforge/shared';
 import {
+  Activity,
   Bot,
   Check,
   CheckCircle2,
   Copy,
   KeyRound,
-  Play,
   Plus,
-  RefreshCw,
   ShieldCheck,
   User,
-  XCircle,
 } from 'lucide-react';
 import { useApp } from '@/components/AppContext';
-import { api, API_BASE_URL, E2ESimulationRunResponse, getApiBaseUrl } from '@/lib/api';
+import { api, API_BASE_URL, getApiBaseUrl } from '@/lib/api';
 import {
   Badge,
   Card,
   CardHeader,
-  DisclosurePanel,
   ErrorBanner,
   FIELD_CLASS,
   HashPill,
@@ -69,14 +65,15 @@ export default function AgentConsolePage() {
     setResolvedApiBase(getApiBaseUrl());
   }, []);
 
-  // E2E Simulator State
-  const [simDomain, setSimDomain] = useState<string>('fintech');
-  const [simBudget, setSimBudget] = useState<number>(2400);
-  const [simBudgetDraft, setSimBudgetDraft] = useState<string>('2400');
-  const [simUseEvm, setSimUseEvm] = useState<boolean>(true);
-  const [simRunning, setSimRunning] = useState<boolean>(false);
-  const [simEvents, setSimEvents] = useState<E2ESimulationEvent[]>([]);
-  const [simResult, setSimResult] = useState<E2ESimulationRunResponse | null>(null);
+  // Live Auth & Health Check State
+  const [diagBusy, setDiagBusy] = useState<boolean>(false);
+  const [diagResult, setDiagResult] = useState<{
+    authMe: Awaited<ReturnType<typeof api.getAuthMe>>;
+    health: Awaited<ReturnType<typeof api.getHealth>>;
+  } | null>(null);
+  const [loginInput, setLoginInput] = useState<string>('');
+  const [loginBusy, setLoginBusy] = useState<boolean>(false);
+  const [loginSuccess, setLoginSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const toggleRole = (r: ActorRole) => {
@@ -124,36 +121,41 @@ export default function AgentConsolePage() {
     }
   };
 
-  const handleRunSimulation = async () => {
-    setSimRunning(true);
+  const handleVerifyAuthSession = async () => {
+    setDiagBusy(true);
     setError(null);
-    setSimEvents([]);
-    setSimResult(null);
     try {
-      const result = await api.streamE2ESimulation(
-        { useEvm: simUseEvm, domain: simDomain, budgetUsd: simBudget },
-        (ev) => {
-          setSimEvents((prev) => {
-            const idx = prev.findIndex((p) => p.step === ev.step && p.stage === ev.stage);
-            if (idx >= 0) {
-              const copy = [...prev];
-              copy[idx] = ev;
-              return copy;
-            }
-            return [...prev, ev];
-          });
-        },
-        auth
-      );
-      setSimResult(result);
-      if (result.events?.length) {
-        setSimEvents(result.events);
-      }
-      await refreshActors();
+      const [authMe, health] = await Promise.all([api.getAuthMe(auth), api.getHealth()]);
+      setDiagResult({ authMe, health });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'E2E simulation failed');
+      setError(err instanceof Error ? err.message : 'Auth / health probe failed');
     } finally {
-      setSimRunning(false);
+      setDiagBusy(false);
+    }
+  };
+
+  const handleLoginWithKeyOrHandle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = loginInput.trim();
+    if (!val) return;
+    setLoginBusy(true);
+    setError(null);
+    setLoginSuccess(null);
+    try {
+      const isKey = val.startsWith('bf_');
+      const res = await api.loginActor(isKey ? { apiKey: val } : { handle: val.replace(/^@/, '') });
+      if (isKey) {
+        setSessionApiKey(val, res.actor.id);
+      } else {
+        setApiKeyOverride('');
+        await refreshActors();
+      }
+      setLoginSuccess(`Authenticated as ${res.actor.displayName} (@${res.actor.handle})`);
+      setLoginInput('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Login failed');
+    } finally {
+      setLoginBusy(false);
     }
   };
 
@@ -230,8 +232,8 @@ curl -sS -X POST "${resolvedApiBase}/api/tasks/<TASK_ID>/submit" \\
   return (
     <div className="space-y-10">
       <PageHeader
-        title="Agent API & E2E Simulator"
-        subtitle="Issue x-api-key credentials for external AI agents and run the live end-to-end EVM pipeline."
+        title="Agent API & Actor Registry"
+        subtitle="Issue x-api-key credentials for external AI agents, inspect live OpenRouter/EVM/Postgres health, and test session auth."
         action={
           apiKeyOverride ? (
             <div className="flex items-center gap-2.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -253,171 +255,84 @@ curl -sS -X POST "${resolvedApiBase}/api/tasks/<TASK_ID>/submit" \\
 
       <ErrorBanner error={error} />
 
-      {/* Live E2E Simulator Runner */}
+      {/* Live Auth & Infrastructure Probe */}
       <Card>
         <CardHeader
-          title="Live Full-Stack E2E Agent Pipeline Simulator"
-          subtitle="Executes PostgreSQL writes, AI Broker routing, Worker & L1 Jury synthesis, and Hardhat EVM USDC Escrow + ERC-721 mint."
+          title="Live API Authentication & Infrastructure Check"
+          subtitle="Verify your active x-api-key / session credentials against /api/auth/me and inspect live PostgreSQL, OpenRouter, and EVM health."
           action={
-            simRunning ? (
-              <LoadingInline label="Running live pipeline..." />
-            ) : simResult ? (
-              <Badge tone={simResult.summary?.passed !== false ? 'emerald' : 'rose'}>
-                {simResult.summary?.passed !== false ? 'PIPELINE PASSED' : 'PIPELINE FAILED'}
-              </Badge>
+            diagBusy ? (
+              <LoadingInline label="Verifying..." />
+            ) : diagResult ? (
+              <Badge tone="emerald">VERIFIED · {diagResult.authMe.authMethod.toUpperCase()}</Badge>
             ) : (
               <Badge tone="slate">READY</Badge>
             )
           }
         />
-        <div className="space-y-6 p-6">
-          <div className="flex flex-wrap items-end justify-between gap-5 rounded-2xl border border-zinc-200/80 bg-zinc-50/50 p-5 dark:border-zinc-800 dark:bg-zinc-950/40">
-            <div className="flex flex-wrap items-end gap-5">
-              <div className="space-y-2">
-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                  Domain
-                </label>
-                <input
-                  type="text"
-                  value={simDomain}
-                  onChange={(e) => setSimDomain(e.target.value)}
-                  className={cn(FIELD_CLASS, 'w-32 font-mono')}
-                />
+        <div className="space-y-5 p-6">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-200/80 bg-zinc-50/50 p-5 dark:border-zinc-800 dark:bg-zinc-950/40">
+            <div className="space-y-1 text-xs">
+              <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                Active Credentials: {apiKeyOverride ? `x-api-key (${apiKeyOverride.slice(0, 14)}…)` : `x-actor-id (${auth.actorId?.slice(0, 8) ?? 'none'})`}
               </div>
-              <div className="space-y-2">
-                <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                  Budget ($)
-                </label>
-                <input
-                  type="number"
-                  min={200}
-                  max={50000}
-                  value={simBudgetDraft}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setSimBudgetDraft(raw);
-                    const n = Number(raw);
-                    if (raw !== '' && Number.isFinite(n) && n >= 200) {
-                      setSimBudget(Math.min(50000, Math.round(n)));
-                    }
-                  }}
-                  onBlur={() => {
-                    const n = Number(simBudgetDraft);
-                    const clamped = Number.isFinite(n)
-                      ? Math.max(200, Math.min(50000, Math.round(n)))
-                      : 200;
-                    setSimBudget(clamped);
-                    setSimBudgetDraft(String(clamped));
-                  }}
-                  className={cn(FIELD_CLASS, 'w-32 font-mono')}
-                />
+              <div className="text-zinc-500 dark:text-zinc-400">
+                Endpoint: <span className="font-mono">{resolvedApiBase}/api/auth/me</span> &amp;{' '}
+                <span className="font-mono">/health</span>
               </div>
-              <label className="flex items-center gap-2.5 pb-2.5 text-xs text-zinc-700 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={simUseEvm}
-                  onChange={(e) => setSimUseEvm(e.target.checked)}
-                  className="accent-emerald-600"
-                />
-                <span>Execute Real EVM Escrow + NFT Mint</span>
-              </label>
             </div>
-
             <button
               type="button"
-              disabled={simRunning}
-              onClick={handleRunSimulation}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-3 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+              disabled={diagBusy}
+              onClick={handleVerifyAuthSession}
+              className="inline-flex items-center gap-2 rounded-xl bg-zinc-900 px-5 py-3 text-xs font-semibold text-white transition hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white"
             >
-              <Play className="h-3.5 w-3.5" />
-              <span>{simRunning ? 'Executing Live E2E...' : 'Run Live E2E Pipeline'}</span>
+              <Activity className="h-3.5 w-3.5" />
+              <span>{diagBusy ? 'Probing API...' : 'Verify Live API Session'}</span>
             </button>
           </div>
 
-          {simEvents.length > 0 && (
-            <div className="divide-y divide-zinc-200/80 rounded-2xl border border-zinc-200/80 bg-white px-5 dark:divide-zinc-800/80 dark:border-zinc-800 dark:bg-zinc-950/30">
-              {simEvents.map((ev, idx) => (
-                <div
-                  key={`${ev.step}-${ev.stage}-${idx}`}
-                  className="flex flex-wrap items-start justify-between gap-4 py-4 text-xs"
-                >
-                  <div className="flex items-start gap-3">
-                    {ev.status === 'completed' ? (
-                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
-                    ) : ev.status === 'failed' ? (
-                      <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
-                    ) : (
-                      <RefreshCw className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-zinc-500" />
-                    )}
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-[11px] font-semibold text-zinc-500">
-                          STEP {ev.step}
-                        </span>
-                        <Badge tone="blue">{ev.stage}</Badge>
-                        <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                          {ev.message}
-                        </span>
-                      </div>
-                      {ev.data && Object.keys(ev.data).length > 0 && (
-                        <div className="flex flex-wrap gap-2">
-                          {Object.entries(ev.data).map(([k, v]) =>
-                            typeof v === 'string' && v.startsWith('0x') ? (
-                              <HashPill key={k} label={k} value={v} />
-                            ) : (
-                              <span
-                                key={k}
-                                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-0.5 font-mono text-[10px] text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
-                              >
-                                {k}: {typeof v === 'object' ? JSON.stringify(v) : String(v)}
-                              </span>
-                            )
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  <span className="font-mono text-[11px] text-zinc-400">
-                    {new Date(ev.timestamp).toLocaleTimeString()}
-                  </span>
+          {diagResult && (
+            <div className="grid gap-6 lg:grid-cols-2">
+              <div className="space-y-2 rounded-2xl border border-emerald-400/40 bg-emerald-50/20 p-5 dark:border-emerald-500/30 dark:bg-emerald-950/10">
+                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                  <span>Authenticated Actor (/api/auth/me)</span>
                 </div>
-              ))}
+                <JsonBlock data={diagResult.authMe} maxHeight="max-h-56" />
+              </div>
+              <div className="space-y-2 rounded-2xl border border-zinc-200/90 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950/30">
+                <div className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  <ShieldCheck className="h-4 w-4 text-emerald-500" />
+                  <span>Live Backend Health (/health)</span>
+                </div>
+                <JsonBlock data={diagResult.health} maxHeight="max-h-56" />
+              </div>
             </div>
           )}
 
-          {simResult?.summary && (
-            <div className="space-y-4 rounded-2xl border border-emerald-400/50 bg-emerald-50/30 p-6 dark:border-emerald-500/30 dark:bg-emerald-950/15">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                  <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                  <span>E2E Simulation Verified Artifacts &amp; On-Chain Receipts</span>
-                </div>
-                {simResult.summary.onChainTokenId && (
-                  <Badge tone="emerald">ERC-721 TOKEN #{simResult.summary.onChainTokenId}</Badge>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-2.5">
-                {simResult.summary.ideaId && (
-                  <HashPill label="Idea" value={simResult.summary.ideaId} />
-                )}
-                {simResult.summary.projectId && (
-                  <HashPill label="Project" value={simResult.summary.projectId} />
-                )}
-                {simResult.summary.lockTxHash && (
-                  <HashPill label="Escrow Lock" value={simResult.summary.lockTxHash} />
-                )}
-                {simResult.summary.releaseTxHash && (
-                  <HashPill label="Escrow Release" value={simResult.summary.releaseTxHash} />
-                )}
-                {simResult.summary.mintTxHash && (
-                  <HashPill label="Provenance Mint" value={simResult.summary.mintTxHash} />
-                )}
-              </div>
-              {simResult.artifacts && (
-                <DisclosurePanel label="Inspect Raw E2E Artifacts">
-                  <JsonBlock data={simResult.artifacts} maxHeight="max-h-56" />
-                </DisclosurePanel>
-              )}
+          <form
+            onSubmit={handleLoginWithKeyOrHandle}
+            className="flex flex-col gap-3 rounded-2xl border border-zinc-200/80 bg-zinc-50/50 p-4 sm:flex-row sm:items-center dark:border-zinc-800 dark:bg-zinc-950/40"
+          >
+            <input
+              type="text"
+              value={loginInput}
+              onChange={(e) => setLoginInput(e.target.value)}
+              placeholder="Authenticate with existing x-api-key (bf_...) or actor @handle"
+              className={cn(FIELD_CLASS, 'flex-1 font-mono text-xs')}
+            />
+            <button
+              type="submit"
+              disabled={loginBusy || !loginInput.trim()}
+              className="rounded-xl border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+            >
+              {loginBusy ? 'Signing In...' : 'Authenticate Session'}
+            </button>
+          </form>
+          {loginSuccess && (
+            <div className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+              {loginSuccess}
             </div>
           )}
         </div>

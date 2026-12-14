@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   SubmitTaskDeliverableRequestSchema,
   TaskKind,
   TaskKindSchema,
+  VerifySandboxRequestSchema,
   WorkerSpecialty,
   sanitizeTaskToCleanRoomPacket,
 } from '@brokerforge/shared';
@@ -14,6 +16,7 @@ import {
   requireMinLevel,
   requireRoles,
 } from '../plugins/auth.js';
+import { nodeSandboxProvider } from '../services/sandbox.js';
 
 function specialtyToTaskKind(specialty: WorkerSpecialty | null): TaskKind | undefined {
   switch (specialty) {
@@ -106,7 +109,31 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       [actor.id]
     );
     const tasks = res.rows.map(mapFungibleTask).map((t) => sanitizeTaskToCleanRoomPacket(t));
-    return { tasks };
+    const submissionsByTaskId: Record<string, Awaited<ReturnType<typeof submissionsRepo.listByTask>>> = {};
+    await Promise.all(
+      tasks.map(async (t) => {
+        const subs = await submissionsRepo.listByTask(t.id);
+        submissionsByTaskId[t.id] = subs.filter((s) => s.workerActorId === actor.id);
+      })
+    );
+    return { tasks, submissionsByTaskId };
+  });
+
+  app.post('/api/tasks/:id/release', async (request) => {
+    const actor = requireActor(request);
+    requireRoles(actor, ['worker']);
+
+    const { id } = request.params as { id: string };
+    if (!isUuid(id)) {
+      throw new HttpError(400, 'INVALID_ID', 'Task id must be a UUID');
+    }
+
+    try {
+      const task = await tasksRepo.releaseTask(id, actor.id);
+      return { task };
+    } catch (err) {
+      throw new HttpError(409, 'TASK_RELEASE_FAILED', err instanceof Error ? err.message : String(err));
+    }
   });
 
   app.post('/api/tasks/:id/claim', async (request) => {
@@ -135,6 +162,47 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
 
     const packet = await tasksRepo.claimTask(id, actor.id);
     return { task: packet };
+  });
+
+  app.post('/api/tasks/:id/verify-sandbox', async (request) => {
+    const actor = requireActor(request);
+    requireRoles(actor, ['worker', 'jury']);
+
+    const { id } = request.params as { id: string };
+    if (!isUuid(id)) {
+      throw new HttpError(400, 'INVALID_ID', 'Task id must be a UUID');
+    }
+
+    const task = await tasksRepo.getById(id);
+    if (!task) {
+      throw new HttpError(404, 'TASK_NOT_FOUND', `Task not found: ${id}`);
+    }
+    if (task.claimedByActorId && task.claimedByActorId !== actor.id) {
+      throw new HttpError(
+        403,
+        'TASK_CLAIMED_BY_OTHER',
+        'Only the claiming worker can verify deliverables for this claimed task'
+      );
+    }
+
+    const body = VerifySandboxRequestSchema.parse(request.body ?? {});
+    const sandbox = await nodeSandboxProvider.executeArtifactTest({
+      taskId: task.id,
+      submissionId: `preview-${actor.id.slice(0, 8)}-${crypto.randomBytes(2).toString('hex')}`,
+      deliverableArtifact: body.deliverableArtifact,
+      acceptanceCriteria: task.acceptanceCriteria,
+      taskKind: task.taskKind,
+    });
+
+    return {
+      runId: sandbox.runId,
+      passed: sandbox.passed,
+      exitCode: sandbox.exitCode,
+      durationMs: sandbox.durationMs,
+      logs: sandbox.logs,
+      summary: sandbox.summary,
+      testResults: sandbox.testResults,
+    };
   });
 
   app.post('/api/tasks/:id/submit', async (request) => {
@@ -174,13 +242,27 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     });
     assertActorScope(request, body.workerActorId);
 
-    const sandboxLogs =
-      body.sandboxLogs.length > 0
-        ? body.sandboxLogs
-        : [
-            `[cleanroom-sandbox] Verified I/O contract keys for task ${task.id}`,
-            `[cleanroom-sandbox] Static safety & identity leak check passed`,
-          ];
+    // Never trust client-supplied testResults or sandboxLogs: always run real isolated sandbox verification
+    const sandbox = await nodeSandboxProvider.executeArtifactTest({
+      taskId: task.id,
+      submissionId: crypto.randomUUID(),
+      deliverableArtifact: body.deliverableArtifact,
+      acceptanceCriteria: task.acceptanceCriteria,
+      taskKind: task.taskKind,
+    });
+
+    if (sandbox.securityViolation) {
+      throw new HttpError(
+        422,
+        'SANDBOX_SECURITY_VIOLATION',
+        sandbox.summary,
+        {
+          runId: sandbox.runId,
+          violations: sandbox.testResults.securityViolations,
+          logs: sandbox.logs,
+        }
+      );
+    }
 
     const submission = await submissionsRepo.create({
       taskId: task.id,
@@ -188,8 +270,8 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
       isAiEmployee: actor.actorKind === 'ai_agent',
       summary: body.summary,
       deliverableArtifact: body.deliverableArtifact,
-      testResults: body.testResults,
-      sandboxLogs,
+      testResults: sandbox.testResults as unknown as Record<string, unknown>,
+      sandboxLogs: sandbox.logs,
       status: 'in_jury',
     });
 
@@ -198,6 +280,15 @@ export async function registerTaskRoutes(app: FastifyInstance): Promise<void> {
     return {
       submission,
       task: sanitizeTaskToCleanRoomPacket(updatedTask),
+      sandbox: {
+        runId: sandbox.runId,
+        passed: sandbox.passed,
+        exitCode: sandbox.exitCode,
+        durationMs: sandbox.durationMs,
+        logs: sandbox.logs,
+        summary: sandbox.summary,
+        testResults: sandbox.testResults,
+      },
     };
   });
 }

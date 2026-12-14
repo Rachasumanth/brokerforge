@@ -1,10 +1,10 @@
 import type { FastifyInstance } from 'fastify';
-import { z } from 'zod';
 import {
   CastJuryVoteRequestSchema,
   CleanRoomTaskPacket,
   JuryConsensus,
   JuryVote,
+  SubmitOssTicketRequestSchema,
   TaskSubmission,
   sanitizeTaskToCleanRoomPacket,
 } from '@brokerforge/shared';
@@ -12,6 +12,7 @@ import {
   actorsRepo,
   juryRepo,
   ledgerRepo,
+  mapOssTicket,
   ossRepo,
   projectsRepo,
   query,
@@ -26,20 +27,15 @@ import {
   brokerSynthesizeJuryFeedback,
   resolveAiEmployeePersona,
 } from '../services/aiBroker.js';
-
-const SubmitOssTicketSchema = z.object({
-  prUrl: z.string().min(5).optional(),
-  submissionPrUrl: z.string().min(5).optional(),
-  summary: z.string().min(5).optional(),
-  notes: z.string().optional(),
-});
+import { reviewOssSubmission } from '../services/ossReviewer.js';
 
 export async function registerJuryRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/jury/queue', async (request) => {
     const actor = requireActor(request);
     requireRoles(actor, ['jury', 'worker']);
 
-    const rawSubmissions = await submissionsRepo.listPendingJury();
+    const statusParam = ((request.query as { status?: string } | undefined)?.status ?? '').trim();
+    const rawSubmissions = await submissionsRepo.listPendingJury(statusParam || undefined);
     const tasksById: Record<string, CleanRoomTaskPacket> = {};
     const votesBySubmission: Record<string, JuryVote[]> = {};
     const consensusBySubmission: Record<string, JuryConsensus> = {};
@@ -277,6 +273,23 @@ export async function registerJuryRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  app.post('/api/oss/tickets/:id/release', async (request) => {
+    const actor = requireActor(request);
+    requireRoles(actor, ['jury', 'worker']);
+
+    const { id } = request.params as { id: string };
+    if (!isUuid(id)) {
+      throw new HttpError(400, 'INVALID_ID', 'OSS ticket id must be a UUID');
+    }
+
+    try {
+      const ticket = await ossRepo.releaseTicket(id, actor.id);
+      return { ticket };
+    } catch (err) {
+      throw new HttpError(409, 'TICKET_RELEASE_FAILED', err instanceof Error ? err.message : String(err));
+    }
+  });
+
   app.post('/api/oss/tickets/:id/submit', async (request) => {
     const actor = requireActor(request);
     requireRoles(actor, ['jury', 'worker']);
@@ -286,8 +299,16 @@ export async function registerJuryRoutes(app: FastifyInstance): Promise<void> {
       throw new HttpError(400, 'INVALID_ID', 'OSS ticket id must be a UUID');
     }
 
-    const body = SubmitOssTicketSchema.parse(request.body ?? {});
-    const tickets = await ossRepo.listTickets();
+    const rawBody = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof rawBody.actorId === 'string') {
+      assertActorScope(request, rawBody.actorId);
+    }
+
+    const body = SubmitOssTicketRequestSchema.parse(rawBody);
+    const [repositories, tickets] = await Promise.all([
+      ossRepo.listRepositories(),
+      ossRepo.listTickets(),
+    ]);
     const existing = tickets.find((t) => t.id === id);
     if (!existing) {
       throw new HttpError(404, 'OSS_TICKET_NOT_FOUND', `OSS ticket not found: ${id}`);
@@ -299,26 +320,51 @@ export async function registerJuryRoutes(app: FastifyInstance): Promise<void> {
       throw new HttpError(403, 'TICKET_CLAIMED_BY_OTHER', 'OSS ticket claimed by another contributor');
     }
 
-    const prUrl =
-      body.prUrl ??
-      body.submissionPrUrl ??
-      `https://github.com/brokerforge/oss/pull/${id.slice(0, 8)}`;
+    const repository = repositories.find((r) => r.id === existing.repoId) ?? null;
+    const review = await reviewOssSubmission({
+      ticket: existing,
+      repository,
+      submission: body,
+    });
 
-    const aiReviewNotes = [
-      `AI Maintainer Review PASSED for "${existing.title}".`,
-      `Verified acceptance criteria (${existing.acceptanceCriteria.length} checks).`,
-      body.summary ? `Contributor notes: ${body.summary}` : 'PR diff & unit assertions verified.',
-      `Awarded +${existing.xpReward} XP and +${existing.bountyCredits} CREDITS.`,
-    ].join(' ');
+    if (!review.approved) {
+      const updatedRes = await query(
+        `UPDATE oss_tickets
+         SET status = 'claimed',
+             claimed_by_actor_id = COALESCE(claimed_by_actor_id, $2),
+             submission_pr_url = COALESCE($3, submission_pr_url),
+             ai_review_notes = $4,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [id, actor.id, body.prUrl ?? body.submissionPrUrl ?? null, review.aiReviewNotes]
+      );
+      const updatedTicket = updatedRes.rows[0] ? mapOssTicket(updatedRes.rows[0]) : existing;
+      return {
+        approved: false,
+        ticket: updatedTicket,
+        actor,
+        xpAwarded: 0,
+        aiReviewNotes: review.aiReviewNotes,
+        leveledUp: false,
+        previousLevel: actor.level,
+        currentLevel: actor.level,
+        providerUsed: review.providerUsed,
+        checkedCriteria: review.checkedCriteria,
+        missingCriteria: review.missingCriteria,
+        sandbox: review.sandbox,
+      };
+    }
 
     const { ticket, actor: updatedActor } = await ossRepo.submitAndMergeTicket(
       id,
       actor.id,
-      prUrl,
-      aiReviewNotes
+      review.effectivePrUrl,
+      review.aiReviewNotes
     );
 
     return {
+      approved: true,
       ticket,
       actor: updatedActor,
       xpAwarded: ticket.xpReward,
@@ -326,6 +372,9 @@ export async function registerJuryRoutes(app: FastifyInstance): Promise<void> {
       leveledUp: updatedActor.levelNumber > actor.levelNumber,
       previousLevel: actor.level,
       currentLevel: updatedActor.level,
+      providerUsed: review.providerUsed,
+      checkedCriteria: review.checkedCriteria,
+      sandbox: review.sandbox,
     };
   });
 }

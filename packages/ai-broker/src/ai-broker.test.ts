@@ -7,6 +7,7 @@ import {
   IdeaAuditResultSchema,
   JuryConsensusSchema,
   JuryVote,
+  SandboxProvider,
   VaultIdea,
 } from '@brokerforge/shared';
 import { describe, expect, it } from 'vitest';
@@ -14,7 +15,7 @@ import { z } from 'zod';
 import {
   auditIdea,
   CohereProvider,
-  computeTextEmbedding64,
+  computeTextEmbedding128,
   createLLMRouterFromEnv,
   decomposeAndRoute,
   DeterministicFallbackProvider,
@@ -23,6 +24,7 @@ import {
   generateComparisonBenchmark,
   GroqProvider,
   LLMRouter,
+  OpenRouterProvider,
   runAiEmployee,
   synthesizeJuryFeedback,
 } from './index.js';
@@ -37,7 +39,7 @@ function makeVaultIdea(overrides: Partial<VaultIdea> = {}): VaultIdea {
     'An edge-deployable webhook relay verifying HMAC-SHA256 signatures, deduplicating retries via idempotency keys, and masking PII fields before staging replay.';
   const emb =
     overrides.embedding ??
-    computeTextEmbedding64(`${title} ${problemStatement} ${fullDescription}`);
+    computeTextEmbedding128(`${title} ${problemStatement} ${fullDescription}`);
 
   return {
     id: overrides.id ?? '20000000-0000-4000-8000-000000000002',
@@ -343,6 +345,7 @@ Here is the structured output:
       packet: analyticsPacket,
       revisionFeedback: 'Include p95 latency alert threshold <= 450ms',
       router,
+      allowFallback: true,
     });
 
     expect(result.isAiEmployee).toBe(true);
@@ -350,6 +353,9 @@ Here is the structured output:
     expect(result.deliverableArtifact).toHaveProperty('eventSchema');
     expect(result.deliverableArtifact).toHaveProperty('sqlKpis');
     expect(result.sandboxLogs.some((l) => l.includes('revision'))).toBe(true);
+    expect(result.sandboxLogs.some((l) => l.includes('Verified') && l.includes('(0 errors)'))).toBe(false);
+    expect((result.testResults as { sandboxExecuted?: boolean }).sandboxExecuted).toBe(false);
+    expect((result.testResults as { selfReportedChecksCount?: number }).selfReportedChecksCount).toBeGreaterThan(0);
     expect(result.artifactHash).toMatch(/^0x[0-9a-f]{64}$/);
   });
 
@@ -448,5 +454,325 @@ Here is the structured output:
     expect(benchmark.upwork.includesIdeationVault).toBe(false);
     expect(benchmark.cursorSolo.independentQaScore).toBeLessThan(benchmark.brokerforge.independentQaScore);
     expect(benchmark.cursorSolo.buyerManagementHours).toBeGreaterThan(benchmark.brokerforge.buyerManagementHours);
+  });
+
+  it('computes L2-normalized 128-dim OpenRouter embeddings with SHA-256 caching and router fallback rules', async () => {
+    let fetchCount = 0;
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (url, init) => {
+      fetchCount++;
+      expect(String(url)).toBe('https://openrouter.ai/api/v1/embeddings');
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      seenPayloads.push(body);
+      const inputs = Array.isArray(body.input) ? (body.input as string[]) : [String(body.input)];
+      return new Response(
+        JSON.stringify({
+          data: inputs.map((txt, index) => ({
+            index,
+            embedding: Array.from({ length: 128 }, (_, j) => (j + 1) * (txt.includes('alpha') ? 2 : 3)),
+          })),
+        }),
+        { status: 200 }
+      );
+    };
+
+    const openRouter = new OpenRouterProvider({
+      keys: ['or_test_key_001'],
+      fetchFn: mockFetch,
+    });
+
+    const vec1 = await openRouter.embedText('  alpha   webhook verifier  ');
+    const vec2 = await openRouter.embedText('alpha webhook verifier');
+    expect(vec1).toHaveLength(128);
+    const norm = Math.sqrt(vec1.reduce((acc, v) => acc + v * v, 0));
+    expect(norm).toBeCloseTo(1, 6);
+    expect(vec2).toEqual(vec1);
+    expect(fetchCount).toBe(1);
+    expect(seenPayloads[0].model).toBe('nvidia/nemotron-3.5-embed-1b:free');
+    expect(seenPayloads[0].dimensions).toBe(128);
+
+    const batch = await openRouter.embedTexts([
+      'alpha webhook verifier',
+      'beta migration simulator',
+      'beta   migration simulator',
+    ]);
+    expect(batch).toHaveLength(3);
+    expect(batch[0]).toEqual(vec1);
+    expect(batch[1]).toEqual(batch[2]);
+    expect(fetchCount).toBe(2);
+    expect(seenPayloads[1].input).toBe('beta migration simulator');
+
+    // Router skips providers without embedText and invokes OpenRouterProvider
+    const groqWithoutEmbed = new GroqProvider({ keys: ['gsk_test_123'] });
+    const liveRouter = new LLMRouter({ fallbackProvider: null });
+    liveRouter.registerProvider(groqWithoutEmbed);
+    liveRouter.registerProvider(openRouter);
+    const routedVec = await liveRouter.embedText('alpha webhook verifier');
+    expect(routedVec).toEqual(vec1);
+    expect(fetchCount).toBe(2);
+
+    // Router with fallbackProvider: null throws when embedding provider fails
+    const failingOpenRouter = new OpenRouterProvider({
+      keys: ['or_test_fail'],
+      fetchFn: async () => new Response('upstream error', { status: 503 }),
+    });
+    const strictRouter = new LLMRouter({ fallbackProvider: null });
+    strictRouter.registerProvider(failingOpenRouter);
+    await expect(strictRouter.embedText('fail me')).rejects.toThrow(/All LLM providers failed/);
+
+    // Router with active fallbackProvider delegates to computeTextEmbedding128 when remote fails
+    const fallbackRouter = new LLMRouter({ fallbackProvider: new DeterministicFallbackProvider() });
+    fallbackRouter.registerProvider(failingOpenRouter);
+    const fallbackVec = await fallbackRouter.embedText('fallback 128 test');
+    expect(fallbackVec).toHaveLength(128);
+    expect(fallbackVec).toEqual(computeTextEmbedding128('fallback 128 test'));
+  });
+
+  it('runs attached SandboxProvider in runAiEmployee and enforces allowFallback gating across modules', async () => {
+    const failingRouter = new LLMRouter({ fallbackProvider: null });
+    const openRouterFailing = new OpenRouterProvider({
+      keys: ['or_test_fail'],
+      fetchFn: async () => new Response('service unavailable', { status: 503 }),
+    });
+    failingRouter.registerProvider(openRouterFailing);
+
+    const packet = CleanRoomTaskPacketSchema.parse({
+      id: '40000000-0000-4000-8000-000000000099',
+      projectId: '30000000-0000-4000-8000-000000000099',
+      taskKind: 'build',
+      title: 'Clean-Room HMAC Module',
+      objective: 'Verify signed webhook payloads in constant time.',
+      inputContract: { rawBody: 'Buffer', sig: 'string' },
+      outputContract: { verified: 'boolean' },
+      acceptanceCriteria: ['Uses timingSafeEqual'],
+      sanitizedContext: 'Isolated module',
+      requiredLevel: 'L2',
+      bountyUsdc: 120,
+      executionMode: 'internal_ai_employee',
+      status: 'open',
+      revisionInstructions: null,
+      deadlineAt: null,
+    });
+
+    // runAiEmployee gates buildDeterministicDeliverable strictly behind allowFallback === true
+    await expect(runAiEmployee({ packet, router: failingRouter })).rejects.toThrow();
+    await expect(
+      runAiEmployee({ packet, router: failingRouter, allowFallback: false })
+    ).rejects.toThrow();
+
+    // When sandbox IS passed with a real/valid deliverable, runAiEmployee attaches real sandbox logs & testResults
+    let sandboxCalledWithTaskId = '';
+    const mockSandbox: SandboxProvider = {
+      async runCheck() {
+        throw new Error('unused');
+      },
+      async executeArtifactTest(input) {
+        sandboxCalledWithTaskId = input.taskId;
+        return {
+          runId: 'sbx-test-001',
+          passed: true,
+          exitCode: 0,
+          durationMs: 42,
+          logs: ['[sandbox:tsc] Compiled 2 file(s) with 0 diagnostics', '[vitest-shim] PASS 2/2'],
+          summary: 'TypeScript compiled cleanly and 2/2 isolated test(s) passed in 42ms',
+        };
+      },
+      async getRunLogs() {
+        return [];
+      },
+    };
+
+    const sbxRes = await runAiEmployee({
+      packet,
+      router: failingRouter,
+      sandbox: mockSandbox,
+      allowFallback: true,
+    });
+    expect(sandboxCalledWithTaskId).toBe(packet.id);
+    expect((sbxRes.testResults as { verifiedBySandbox?: boolean }).verifiedBySandbox).toBe(true);
+    expect((sbxRes.testResults as { sandboxExecuted?: boolean }).sandboxExecuted).toBe(true);
+    expect((sbxRes.testResults as { exitCode?: number }).exitCode).toBe(0);
+    expect(sbxRes.sandboxLogs.some((l) => l.includes('sbx-test-001'))).toBe(true);
+    expect(sbxRes.sandboxLogs.some((l) => l.includes('[sandbox] Verified 2/2 automated contract checks'))).toBe(false);
+
+    // allowFallback: false cleanly surfaces errors across ideaAuditor, buyerMatcher, taskDecomposer, jurySynthesizer
+    await expect(
+      auditIdea({
+        idea: {
+          title: 'Distributed Postgres Lock Simulation Engine',
+          problemStatement: 'DDL schema migrations cause unexpected table lock outages in production clusters.',
+          fullDescription: 'Replays anonymized lock signatures against shadow Postgres containers before CI merge.',
+          domain: 'devtools',
+          targetAudience: 'Database reliability teams',
+        },
+        router: failingRouter,
+        allowFallback: false,
+      })
+    ).rejects.toThrow();
+
+    await expect(
+      discoverAndMatch({
+        request: {
+          goal: 'Need a clean-room webhook verification firewall',
+          budgetUsd: 2000,
+          timelineDays: 10,
+          domain: 'devtools',
+          desiredAsset: 'polished_product',
+        },
+        vaultIdeas: [makeVaultIdea()],
+        router: failingRouter,
+        allowFallback: false,
+      })
+    ).rejects.toThrow();
+
+    await expect(
+      decomposeAndRoute({
+        request: {
+          projectId: '30000000-0000-4000-8000-000000000099',
+          title: 'Webhook Firewall',
+          buyerGoal: 'Verify HMAC webhooks cleanly',
+          domain: 'devtools',
+          budgetUsd: 1800,
+          timelineDays: 10,
+        },
+        router: failingRouter,
+        allowFallback: false,
+      })
+    ).rejects.toThrow();
+
+    const subId = crypto.randomUUID();
+    const projId = crypto.randomUUID();
+    await expect(
+      synthesizeJuryFeedback({
+        submissionId: subId,
+        projectId: projId,
+        votes: [
+          {
+            id: crypto.randomUUID(),
+            submissionId: subId,
+            projectId: projId,
+            jurorActorId: '10000000-0000-4000-8000-000000000009',
+            score: 55,
+            passed: false,
+            structuredComments: {
+              strengths: ['Good structure'],
+              defects: ['Missing signature check'],
+              requestedChanges: ['Implement timingSafeEqual'],
+              confidence: 0.9,
+            },
+            outlierWeight: 1,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+        router: failingRouter,
+        allowFallback: false,
+      })
+    ).rejects.toThrow();
+  });
+
+  it('grounds benchmarkEngine in live platformMetrics and uses options.router to refine market comparison', async () => {
+    const mockOpenRouter = new OpenRouterProvider({
+      keys: ['or_bench_mock'],
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            model: 'openrouter/free',
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    recommendationSummary:
+                      'Grounded in 6 live DB projects, BrokerForge keeps spend fixed at $2400 while delivering ~90/100 jury-verified QA in ~8 days vs higher Upwork coordination and solo Cursor risk.',
+                    brokerforgeTradeoffNote: 'Clean-room packet handoffs benefit from clear acceptance criteria upfront.',
+                    upworkAdjustments: {
+                      estimatedTimelineDays: 25,
+                      buyerManagementHours: 24,
+                      tradeoffNote: 'Regulated fintech compliance requires extra manual security vetting on Upwork.',
+                    },
+                    cursorAdjustments: {
+                      estimatedTimelineDays: 28,
+                      buyerManagementHours: 54,
+                      tradeoffNote: 'Solo prompting lacks independent adversarial verification for fintech cryptography.',
+                    },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        ),
+    });
+    const benchRouter = new LLMRouter({ fallbackProvider: null });
+    benchRouter.registerProvider(mockOpenRouter);
+
+    const bench = await generateComparisonBenchmark(
+      { budgetUsd: 2400, domain: 'fintech', productTier: 'mvp' },
+      {
+        router: benchRouter,
+        platformMetrics: {
+          sampleProjects: 6,
+          avgProjectBudgetUsd: 2150,
+          avgTaskBountyUsd: 380,
+          avgJuryScore: 91.5,
+          avgTasksPerProject: 4.5,
+        },
+      }
+    );
+
+    expect(ComparisonBenchmarkSchema.parse(bench)).toEqual(bench);
+    expect(bench.brokerforge.estimatedTotalUsd).toBe(2400);
+    expect(bench.brokerforge.lineItems.reduce((s, x) => s + x.costUsd, 0)).toBe(2400);
+    expect(bench.brokerforge.independentQaScore).toBe(91);
+    expect(bench.brokerforge.risksAndTradeoffs.some((r) => r.includes('6 live BrokerForge DB project(s)'))).toBe(true);
+    expect(bench.recommendationSummary).toContain('Grounded in 6 live DB projects');
+    expect(bench.upwork.estimatedTimelineDays).toBe(25);
+    expect(bench.cursorSolo.buyerManagementHours).toBe(54);
+  });
+
+  it('OpenRouterProvider disables reasoning by default and retries on empty reasoning-length completions', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const provider = new OpenRouterProvider({
+      keys: ['or_reasoning_retry_mock'],
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        calls.push(body);
+        if (calls.length === 1) {
+          return new Response(
+            JSON.stringify({
+              model: 'meta/muse-ember-1.1:free',
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: { content: null, reasoning: 'thinking...' },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'nvidia/nemotron-3.5-lightning:free',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { content: '{"ok":true}' },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      },
+    });
+
+    const result = await provider.generateText({
+      messages: [{ role: 'user', content: 'ping' }],
+      maxTokens: 500,
+    });
+
+    expect(calls.length).toBe(2);
+    expect(calls[0].reasoning).toEqual({ enabled: false });
+    expect(calls[1].max_tokens).toBeGreaterThanOrEqual(3200);
+    expect(result.text).toBe('{"ok":true}');
   });
 });

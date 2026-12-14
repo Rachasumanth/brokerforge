@@ -88,12 +88,8 @@ export function hashApiKey(rawKey: string): string {
   return crypto.createHash('sha256').update(rawKey).digest('hex');
 }
 
-/**
- * Deterministic 64-dim unit embedding for pgvector semantic uniqueness checks.
- * Can be superseded by remote embeddings when available without changing schema.
- */
-export function computeTextEmbedding64(text: string): number[] {
-  const vec = new Array<number>(64).fill(0);
+function computeHashedEmbedding(text: string, dims: number): number[] {
+  const vec = new Array<number>(dims).fill(0);
   const tokens = text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -103,8 +99,8 @@ export function computeTextEmbedding64(text: string): number[] {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const h = crypto.createHash('sha256').update(token).digest();
-    const idx1 = h[0] % 64;
-    const idx2 = h[1] % 64;
+    const idx1 = h[0] % dims;
+    const idx2 = h[1] % dims;
     const sign1 = (h[2] & 1) === 0 ? 1 : -1;
     const sign2 = (h[3] & 1) === 0 ? 1 : -1;
     vec[idx1] += sign1 * 1.0;
@@ -113,12 +109,27 @@ export function computeTextEmbedding64(text: string): number[] {
     if (i + 1 < tokens.length) {
       const bigram = `${token}_${tokens[i + 1]}`;
       const hb = crypto.createHash('sha256').update(bigram).digest();
-      vec[hb[0] % 64] += ((hb[1] & 1) === 0 ? 1 : -1) * 0.75;
+      vec[hb[0] % dims] += ((hb[1] & 1) === 0 ? 1 : -1) * 0.75;
     }
   }
 
   const norm = Math.sqrt(vec.reduce((acc, v) => acc + v * v, 0)) || 1;
   return vec.map((v) => Number((v / norm).toFixed(6)));
+}
+
+/**
+ * Deterministic 64-dim unit embedding kept for unit compatibility.
+ */
+export function computeTextEmbedding64(text: string): number[] {
+  return computeHashedEmbedding(text, 64);
+}
+
+/**
+ * Deterministic 128-dim unit embedding for pgvector semantic uniqueness checks.
+ * Can be superseded by remote OpenRouter embeddings when available without changing schema.
+ */
+export function computeTextEmbedding128(text: string): number[] {
+  return computeHashedEmbedding(text, 128);
 }
 
 export function formatPgVector(vec: number[]): string {

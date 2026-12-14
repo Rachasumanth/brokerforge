@@ -64,6 +64,8 @@ export async function runMigrations(): Promise<string[]> {
 export async function resetDatabase(): Promise<void> {
   const pool = getPool();
   await pool.query(`
+    DROP TABLE IF EXISTS broker_chat_messages CASCADE;
+    DROP TABLE IF EXISTS broker_chats CASCADE;
     DROP TABLE IF EXISTS provenance_certificates CASCADE;
     DROP TABLE IF EXISTS oss_tickets CASCADE;
     DROP TABLE IF EXISTS oss_repositories CASCADE;

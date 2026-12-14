@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   ActorPublic,
+  CreditsLedgerEntry,
   FungibleTask,
   LicenseType,
   Project,
@@ -27,7 +28,7 @@ import {
   deriveActorAddress,
 } from '@brokerforge/contracts';
 import { getConfig } from '../config.js';
-import { isUuid } from '../errors.js';
+import { HttpError, isUuid } from '../errors.js';
 
 export interface EvmHealthStatus {
   enabled: boolean;
@@ -50,6 +51,17 @@ function getEvmAdapterInstance(): SettlementAdapter {
     });
   }
   return cachedAdapter;
+}
+
+function resetCachedAdapter(): void {
+  cachedAdapter = null;
+}
+
+function toEvmUnavailableError(err: unknown, context: string): HttpError {
+  if (err instanceof HttpError) return err;
+  const msg = err instanceof Error ? err.message : String(err);
+  resetCachedAdapter();
+  return new HttpError(503, 'EVM_UNAVAILABLE', `${context}: ${msg}`);
 }
 
 export async function getEvmHealthStatus(): Promise<EvmHealthStatus> {
@@ -85,6 +97,178 @@ export async function getEvmHealthStatus(): Promise<EvmHealthStatus> {
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+export async function fundLocalHardhatUsdc(input: {
+  actor: ActorPublic;
+  amountUsdc: number;
+}): Promise<{
+  entry: CreditsLedgerEntry;
+  txHash: string;
+  walletAddress: string;
+  onChainBalanceUsdc: number;
+}> {
+  const { evmEnabled } = getConfig();
+  if (!evmEnabled) {
+    throw new HttpError(
+      403,
+      'FAUCET_LOCAL_ONLY',
+      'Local MockUSDC faucet is only enabled when EVM is active on Hardhat chainId 31337'
+    );
+  }
+
+  let conn: ConnectionInfo;
+  const adapter = getEvmAdapterInstance();
+  try {
+    conn = await adapter.connect();
+  } catch (err) {
+    throw toEvmUnavailableError(err, 'Unable to connect to Hardhat EVM RPC for faucet');
+  }
+
+  if (conn.chainId !== 31337) {
+    throw new HttpError(
+      403,
+      'FAUCET_LOCAL_ONLY',
+      `MockUSDC faucet is strictly restricted to local Hardhat chainId 31337 (connected chainId=${conn.chainId})`
+    );
+  }
+
+  const walletAddress = input.actor.walletAddress || deriveActorAddress(input.actor.id);
+  let faucetRes: { txHash: string; newBalanceUsdc: number };
+  try {
+    const res = await adapter.fundMockUsdc(walletAddress, input.amountUsdc);
+    faucetRes = { txHash: res.txHash, newBalanceUsdc: res.newBalanceUsdc };
+  } catch (err) {
+    throw toEvmUnavailableError(err, 'MockUSDC faucet contract call failed');
+  }
+
+  const entry = await ledgerRepo.recordEntry({
+    actorId: input.actor.id,
+    entryType: 'credits_grant',
+    currency: 'USDC',
+    deltaAmount: input.amountUsdc,
+    referenceType: 'hardhat_faucet',
+    referenceId: walletAddress,
+    txHash: faucetRes.txHash,
+    note: `Local Hardhat MockUSDC faucet grant (+${input.amountUsdc} USDC)`,
+  });
+
+  return {
+    entry,
+    txHash: faucetRes.txHash,
+    walletAddress,
+    onChainBalanceUsdc: faucetRes.newBalanceUsdc,
+  };
+}
+
+export async function lockProjectEscrow(input: {
+  project: Project;
+  buyer: ActorPublic;
+  amountUsdc: number;
+}): Promise<{
+  project: Project;
+  lockTxHash: string;
+  rail: SettlementRail;
+  amountUsdc: number;
+  contractAddresses: ConnectionInfo['contracts'] | null;
+}> {
+  const { project, buyer } = input;
+  const config = getConfig();
+  const totalUsdc = Number(Math.max(1, input.amountUsdc).toFixed(6));
+
+  const existingBuyerEscrowRes = await query<{ c: string; tx_hash: string | null }>(
+    `SELECT COUNT(*)::text AS c, MAX(tx_hash) AS tx_hash
+     FROM credits_ledger
+     WHERE actor_id = $1 AND entry_type = 'escrow_lock' AND reference_type = 'project' AND reference_id = $2`,
+    [buyer.id, project.id]
+  );
+  const alreadyLockedInLedger = Number(existingBuyerEscrowRes.rows[0]?.c ?? 0) > 0;
+  const existingLedgerTxHash = existingBuyerEscrowRes.rows[0]?.tx_hash ?? null;
+
+  if (!alreadyLockedInLedger) {
+    const buyerUsdc = await ledgerRepo.getBalance(buyer.id, 'USDC');
+    if (buyerUsdc < totalUsdc) {
+      throw new HttpError(
+        402,
+        'INSUFFICIENT_USDC_BALANCE',
+        `Insufficient USDC balance (${buyerUsdc} USDC) to lock ${totalUsdc} USDC escrow for project "${project.title}".`
+      );
+    }
+  }
+
+  let usedRail: SettlementRail = 'offchain_credits';
+  let lockTxHash: string;
+  let contractAddresses: ConnectionInfo['contracts'] | null = null;
+
+  if (config.evmEnabled) {
+    const adapter = getEvmAdapterInstance();
+    try {
+      const conn = await adapter.connect();
+      contractAddresses = conn.contracts;
+
+      const existingEscrow = await adapter.getEscrow(project.id);
+      if (existingEscrow.status === 'NONE') {
+        const lockRes = await adapter.lockEscrow({
+          projectId: project.id,
+          buyerActorId: buyer.id,
+          buyerWalletAddress: buyer.walletAddress,
+          amountUsdc: totalUsdc,
+        });
+        lockTxHash = lockRes.txHash;
+      } else if (existingEscrow.status === 'FUNDED') {
+        lockTxHash = project.escrowTxHash || existingLedgerTxHash || '';
+        if (!lockTxHash) {
+          throw new HttpError(
+            503,
+            'EVM_UNAVAILABLE',
+            `Escrow for project ${project.id} is FUNDED on-chain without recorded lock txHash`
+          );
+        }
+      } else {
+        throw new HttpError(
+          409,
+          'ESCROW_ALREADY_FINALIZED',
+          `On-chain escrow already finalized (${existingEscrow.status})`
+        );
+      }
+      usedRail = 'evm_usdc_escrow';
+    } catch (err) {
+      throw toEvmUnavailableError(err, 'EVM escrow lock unavailable');
+    }
+  } else {
+    usedRail = 'offchain_credits';
+    lockTxHash =
+      project.escrowTxHash ||
+      existingLedgerTxHash ||
+      computeSha256Hex(`offchain:lock:${project.id}:${Date.now()}`);
+  }
+
+  if (!alreadyLockedInLedger) {
+    await ledgerRepo.recordEntry({
+      actorId: buyer.id,
+      entryType: 'escrow_lock',
+      currency: 'USDC',
+      deltaAmount: -totalUsdc,
+      referenceType: 'project',
+      referenceId: project.id,
+      txHash: lockTxHash,
+      note: `${usedRail === 'evm_usdc_escrow' ? 'EVM' : 'Off-chain'} escrow lock for ${project.title}`,
+    });
+  }
+
+  const updatedProject = await projectsRepo.updateStatus(project.id, {
+    escrowTxHash: lockTxHash,
+    settlementRail: usedRail,
+    escrowAmountUsdc: totalUsdc,
+  });
+
+  return {
+    project: updatedProject,
+    lockTxHash,
+    rail: usedRail,
+    amountUsdc: totalUsdc,
+    contractAddresses,
+  };
 }
 
 export function computeSettlementSplits(input: {
@@ -232,9 +416,38 @@ export async function settleProject(input: {
 }): Promise<SettleProjectOutput> {
   const { project, buyer, idea, tasks, actorsById, forceOffchain } = input;
   const config = getConfig();
+
+  if (forceOffchain && config.evmEnabled) {
+    throw new HttpError(
+      400,
+      'FORCE_OFFCHAIN_FORBIDDEN',
+      'forceOffchain is disallowed when EVM settlement is enabled'
+    );
+  }
+
   const totalUsdc = Number(
     (project.escrowAmountUsdc > 0 ? project.escrowAmountUsdc : project.budgetUsd || 100).toFixed(6)
   );
+
+  const existingBuyerEscrowRes = await query<{ c: string; tx_hash: string | null }>(
+    `SELECT COUNT(*)::text AS c, MAX(tx_hash) AS tx_hash
+     FROM credits_ledger
+     WHERE actor_id = $1 AND entry_type = 'escrow_lock' AND reference_type = 'project' AND reference_id = $2`,
+    [buyer.id, project.id]
+  );
+  const alreadyLockedInLedger = Number(existingBuyerEscrowRes.rows[0]?.c ?? 0) > 0;
+  const existingLedgerTxHash = existingBuyerEscrowRes.rows[0]?.tx_hash ?? null;
+
+  if (!alreadyLockedInLedger) {
+    const buyerUsdc = await ledgerRepo.getBalance(buyer.id, 'USDC');
+    if (buyerUsdc < totalUsdc) {
+      throw new HttpError(
+        402,
+        'INSUFFICIENT_USDC_BALANCE',
+        `Insufficient USDC balance (${buyerUsdc} USDC) to settle ${totalUsdc} USDC escrow for project "${project.title}".`
+      );
+    }
+  }
 
   const splits = computeSettlementSplits({
     project,
@@ -280,16 +493,16 @@ export async function settleProject(input: {
     `${licenseType}:${assetType}:${project.id}:${buyer.id}`
   );
 
-  let usedRail: SettlementRail = 'offchain_credits';
-  let lockTxHash = computeSha256Hex(`offchain:lock:${project.id}:${Date.now()}`);
-  let releaseTxHash = computeSha256Hex(`offchain:release:${project.id}:${Date.now()}`);
-  let mintTxHash = computeSha256Hex(`offchain:mint:${project.id}:${Date.now()}`);
+  let usedRail: SettlementRail;
+  let lockTxHash: string;
+  let releaseTxHash: string;
+  let mintTxHash: string;
   let tokenId: string | null = null;
   let chainId: number | null = null;
   let contractAddress: string | null = null;
   let contractAddresses: ConnectionInfo['contracts'] | null = null;
 
-  if (config.evmEnabled && !forceOffchain) {
+  if (config.evmEnabled) {
     try {
       const adapter = getEvmAdapterInstance();
       const conn = await adapter.connect();
@@ -305,9 +518,13 @@ export async function settleProject(input: {
         });
         lockTxHash = lockRes.txHash;
       } else if (existingEscrow.status === 'FUNDED') {
-        lockTxHash = project.escrowTxHash || lockTxHash;
+        lockTxHash = project.escrowTxHash || existingLedgerTxHash || '';
       } else {
-        throw new Error(`On-chain escrow already finalized (${existingEscrow.status})`);
+        throw new HttpError(
+          409,
+          'ESCROW_ALREADY_FINALIZED',
+          `On-chain escrow already finalized (${existingEscrow.status})`
+        );
       }
 
       const releaseRes = await adapter.releaseEscrowSplits({
@@ -315,6 +532,9 @@ export async function settleProject(input: {
         splits,
       });
       releaseTxHash = releaseRes.txHash;
+      if (!lockTxHash) {
+        lockTxHash = releaseTxHash;
+      }
 
       const certRes = await adapter.mintProvenanceCertificate({
         projectId: project.id,
@@ -336,41 +556,30 @@ export async function settleProject(input: {
       chainId = certRes.chainId;
       contractAddress = certRes.contractAddress;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      // Fallback cleanly ONLY if RPC / deployment is unavailable; rethrow contract/domain state errors
-      if (
-        msg.includes('ECONNREFUSED') ||
-        msg.includes('could not detect network') ||
-        msg.includes('not deployed') ||
-        msg.includes('fetch failed')
-      ) {
-        usedRail = 'offchain_credits';
-      } else {
-        throw err;
-      }
+      throw toEvmUnavailableError(err, 'EVM settlement failed');
     }
+  } else {
+    usedRail = 'offchain_credits';
+    lockTxHash =
+      project.escrowTxHash ||
+      existingLedgerTxHash ||
+      computeSha256Hex(`offchain:lock:${project.id}:${Date.now()}`);
+    releaseTxHash = computeSha256Hex(`offchain:release:${project.id}:${Date.now()}`);
+    mintTxHash = computeSha256Hex(`offchain:mint:${project.id}:${Date.now()}`);
   }
 
-  // Record off-chain buyer escrow debit mirror cleanly (for both EVM & off-chain rails)
-  const existingBuyerEscrowRes = await query<{ c: string }>(
-    `SELECT COUNT(*)::text AS c FROM credits_ledger
-     WHERE actor_id = $1 AND entry_type = 'escrow_lock' AND reference_type = 'project' AND reference_id = $2`,
-    [buyer.id, project.id]
-  );
-  if (Number(existingBuyerEscrowRes.rows[0]?.c ?? 0) === 0) {
-    const buyerUsdc = await ledgerRepo.getBalance(buyer.id, 'USDC');
-    if (buyerUsdc >= totalUsdc) {
-      await ledgerRepo.recordEntry({
-        actorId: buyer.id,
-        entryType: 'escrow_lock',
-        currency: 'USDC',
-        deltaAmount: -totalUsdc,
-        referenceType: 'project',
-        referenceId: project.id,
-        txHash: lockTxHash,
-        note: `${usedRail === 'evm_usdc_escrow' ? 'EVM' : 'Off-chain'} escrow lock for ${project.title}`,
-      });
-    }
+  // Record buyer escrow debit mirror cleanly if not already locked during /commission
+  if (!alreadyLockedInLedger) {
+    await ledgerRepo.recordEntry({
+      actorId: buyer.id,
+      entryType: 'escrow_lock',
+      currency: 'USDC',
+      deltaAmount: -totalUsdc,
+      referenceType: 'project',
+      referenceId: project.id,
+      txHash: lockTxHash,
+      note: `${usedRail === 'evm_usdc_escrow' ? 'EVM' : 'Off-chain'} escrow lock for ${project.title}`,
+    });
   }
 
   // Credit split recipients in off-chain ledger audit log (avoid duplicating task-approval payouts)

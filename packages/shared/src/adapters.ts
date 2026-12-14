@@ -16,11 +16,18 @@ export interface LLMMessage {
   content: string;
 }
 
+export interface LLMImageAttachment {
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
 export interface LLMGenerateRequest {
   messages: LLMMessage[];
   temperature?: number;
   maxTokens?: number;
   model?: string;
+  attachments?: LLMImageAttachment[];
 }
 
 export interface LLMGenerateResponse {

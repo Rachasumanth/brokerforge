@@ -59,6 +59,7 @@ export const BuyerDiscoveryRequestSchema = z.object({
   timelineDays: z.number().int().min(1).max(365),
   domain: z.string().min(2).max(80),
   desiredAsset: DesiredAssetTypeSchema,
+  limit: z.number().int().min(1).max(12).optional(),
 });
 export type BuyerDiscoveryRequest = z.infer<typeof BuyerDiscoveryRequestSchema>;
 
@@ -112,6 +113,21 @@ export const SubmitTaskDeliverableRequestSchema = z.object({
 });
 export type SubmitTaskDeliverableRequest = z.infer<typeof SubmitTaskDeliverableRequestSchema>;
 
+export const VerifySandboxRequestSchema = z.object({
+  deliverableArtifact: z.record(z.unknown()),
+});
+export type VerifySandboxRequest = z.infer<typeof VerifySandboxRequestSchema>;
+
+export const SubmitOssTicketRequestSchema = z.object({
+  prUrl: z.string().url().optional(),
+  submissionPrUrl: z.string().url().optional(),
+  patchContent: z.string().min(15).optional(),
+  files: z.record(z.string()).optional(),
+  summary: z.string().min(10).optional(),
+  notes: z.string().optional(),
+});
+export type SubmitOssTicketRequest = z.infer<typeof SubmitOssTicketRequestSchema>;
+
 export const CastJuryVoteRequestSchema = z.object({
   submissionId: z.string().uuid(),
   jurorActorId: z.string().uuid(),
@@ -130,20 +146,11 @@ export type BenchmarkRequest = z.infer<typeof BenchmarkRequestSchema>;
 
 export const TopupCreditsRequestSchema = z.object({
   actorId: z.string().uuid(),
-  creditsAmount: z.number().min(10).max(1000000),
-  planName: z.string().default('pro_topup'),
+  usdcAmount: z.number().min(1).max(100000).optional(),
+  creditsAmount: z.number().min(10).max(1000000).optional(),
+  planName: z.string().default('usdc_conversion'),
 });
 export type TopupCreditsRequest = z.infer<typeof TopupCreditsRequestSchema>;
-
-export const E2ESimulationEventSchema = z.object({
-  step: z.number().int().min(1),
-  stage: z.string(),
-  status: z.enum(['started', 'completed', 'failed']),
-  message: z.string(),
-  data: z.record(z.unknown()).optional(),
-  timestamp: z.string(),
-});
-export type E2ESimulationEvent = z.infer<typeof E2ESimulationEventSchema>;
 
 export function redactIdeaToTeaser(
   idea: z.infer<typeof VaultIdeaSchema>,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   LLMGenerateRequest,
   LLMGenerateResponse,
@@ -8,7 +9,7 @@ import {
 } from '@brokerforge/shared';
 import { parseProviderKeys, redactSecrets } from './env.js';
 import { describeZodSchema, parseAndValidateStructuredOutput } from './jsonParser.js';
-import { computeTextEmbedding64 } from './similarity.js';
+import { computeTextEmbedding128, l2Normalize } from './similarity.js';
 
 export type FetchLike = typeof fetch;
 
@@ -44,6 +45,9 @@ interface KeySlotState {
 export interface ProviderOptions {
   keys?: string[];
   model?: string;
+  embeddingModel?: string;
+  embeddingDimensions?: number;
+  maxEmbeddingCacheSize?: number;
   timeoutMs?: number;
   cooldownMs?: number;
   fetchFn?: FetchLike;
@@ -177,10 +181,9 @@ export abstract class KeyRotatingHttpProvider implements LLMProvider {
     };
   }
 
-  private async executeWithRotation(
-    request: LLMGenerateRequest,
-    jsonMode: boolean
-  ): Promise<LLMGenerateResponse> {
+  protected async runWithKeyRotation<T>(
+    operation: (apiKey: string) => Promise<T>
+  ): Promise<{ value: T; latencyMs: number }> {
     if (this.keys.length === 0) {
       const msg = `${this.id}: no API keys configured`;
       this.lastError = msg;
@@ -222,20 +225,14 @@ export abstract class KeyRotatingHttpProvider implements LLMProvider {
     for (const idx of tryOrder) {
       const started = Date.now();
       try {
-        const result = await this.invokeApi(this.keys[idx], request, jsonMode);
+        const value = await operation(this.keys[idx]);
         const latencyMs = Date.now() - started;
         this.activeKeyIndex = idx;
         this.keyStates[idx].cooldownUntilMs = 0;
         this.successCount++;
         this.totalLatencyMs += latencyMs;
         this.lastError = null;
-        return {
-          text: result.text,
-          providerId: this.id,
-          model: result.model,
-          latencyMs,
-          usage: result.usage,
-        };
+        return { value, latencyMs };
       } catch (err) {
         const providerErr =
           err instanceof LLMProviderError
@@ -272,6 +269,22 @@ export abstract class KeyRotatingHttpProvider implements LLMProvider {
         retryable: true,
       })
     );
+  }
+
+  private async executeWithRotation(
+    request: LLMGenerateRequest,
+    jsonMode: boolean
+  ): Promise<LLMGenerateResponse> {
+    const { value: result, latencyMs } = await this.runWithKeyRotation((apiKey) =>
+      this.invokeApi(apiKey, request, jsonMode)
+    );
+    return {
+      text: result.text,
+      providerId: this.id,
+      model: result.model,
+      latencyMs,
+      usage: result.usage,
+    };
   }
 
   protected async fetchJsonWithTimeout(
@@ -331,6 +344,28 @@ abstract class OpenAICompatibleProvider extends KeyRotatingHttpProvider {
   protected readonly extraHeaders: Record<string, string> = {};
   protected readonly supportsResponseFormat: boolean = true;
 
+  protected getExtraRequestFields(
+    _request: LLMGenerateRequest,
+    _jsonMode: boolean
+  ): Record<string, unknown> {
+    return {};
+  }
+
+  private async postChatCompletion(
+    apiKey: string,
+    payload: Record<string, unknown>
+  ): Promise<{ status: number; ok: boolean; json: Record<string, unknown>; rawText: string }> {
+    return this.fetchJsonWithTimeout(this.endpointUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+        ...this.extraHeaders,
+      },
+      body: JSON.stringify(payload),
+    });
+  }
+
   protected async invokeApi(
     apiKey: string,
     request: LLMGenerateRequest,
@@ -341,48 +376,88 @@ abstract class OpenAICompatibleProvider extends KeyRotatingHttpProvider {
     usage?: LLMGenerateResponse['usage'];
   }> {
     const model = request.model ?? this.defaultModel;
+    const imageAttachments = (request.attachments ?? []).filter((a) =>
+      a.mimeType.toLowerCase().startsWith('image/') && a.dataUrl.startsWith('data:image/')
+    );
+
+    const buildWireMessages = (includeImages: boolean): Array<Record<string, unknown>> => {
+      if (!includeImages || imageAttachments.length === 0) {
+        return request.messages.map((m) => ({ role: m.role, content: m.content }));
+      }
+      const lastUserIdx = request.messages.map((m) => m.role).lastIndexOf('user');
+      return request.messages.map((m, idx) => {
+        if (idx !== lastUserIdx) {
+          return { role: m.role, content: m.content };
+        }
+        return {
+          role: m.role,
+          content: [
+            { type: 'text', text: m.content },
+            ...imageAttachments.map((img) => ({
+              type: 'image_url',
+              image_url: { url: img.dataUrl },
+            })),
+          ],
+        };
+      });
+    };
+
     const basePayload: Record<string, unknown> = {
       model,
-      messages: request.messages,
+      messages: buildWireMessages(imageAttachments.length > 0),
       temperature: request.temperature ?? (jsonMode ? 0.15 : 0.4),
       max_tokens: request.maxTokens ?? 1400,
+      ...this.getExtraRequestFields(request, jsonMode),
     };
 
     if (jsonMode && this.supportsResponseFormat) {
       basePayload.response_format = { type: 'json_object' };
     }
 
-    let res = await this.fetchJsonWithTimeout(this.endpointUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${apiKey}`,
-        ...this.extraHeaders,
-      },
-      body: JSON.stringify(basePayload),
-    });
+    let res = await this.postChatCompletion(apiKey, basePayload);
 
-    // Some models (e.g., certain OpenRouter free routes) reject response_format with 400; retry cleanly without it.
-    if (!res.ok && res.status === 400 && jsonMode && this.supportsResponseFormat) {
+    // Some models (e.g., certain OpenRouter free routes) reject response_format, reasoning, or image_url with 400/415/422; retry cleanly as plain JSON/text.
+    if (
+      !res.ok &&
+      (res.status === 400 || res.status === 415 || res.status === 422) &&
+      (basePayload.response_format || basePayload.reasoning || imageAttachments.length > 0)
+    ) {
       delete basePayload.response_format;
-      res = await this.fetchJsonWithTimeout(this.endpointUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
-          ...this.extraHeaders,
-        },
-        body: JSON.stringify(basePayload),
-      });
+      delete basePayload.reasoning;
+      if (imageAttachments.length > 0) {
+        basePayload.messages = buildWireMessages(false);
+      }
+      res = await this.postChatCompletion(apiKey, basePayload);
     }
 
     if (!res.ok) {
       throw this.classifyHttpFailure(res.status, res.rawText);
     }
 
-    const choices = res.json.choices as Array<Record<string, unknown>> | undefined;
-    const message = choices?.[0]?.message as Record<string, unknown> | undefined;
-    const content = typeof message?.content === 'string' ? message.content : '';
+    let choices = res.json.choices as Array<Record<string, unknown>> | undefined;
+    let choice = choices?.[0];
+    let message = choice?.message as Record<string, unknown> | undefined;
+    let content = typeof message?.content === 'string' ? message.content : '';
+    const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : '';
+
+    // Thinking/reasoning models routed dynamically (e.g., openrouter/free) can exhaust max_tokens on hidden reasoning tokens and return null content.
+    if (!content.trim() && (finishReason === 'length' || this.id === 'openrouter')) {
+      const retryPayload: Record<string, unknown> = {
+        ...basePayload,
+        max_tokens: Math.max(Number(basePayload.max_tokens || 1400), 3200),
+      };
+      if (finishReason === 'length' && retryPayload.reasoning) {
+        delete retryPayload.reasoning;
+      }
+      const retryRes = await this.postChatCompletion(apiKey, retryPayload);
+      if (retryRes.ok) {
+        res = retryRes;
+        choices = res.json.choices as Array<Record<string, unknown>> | undefined;
+        choice = choices?.[0];
+        message = choice?.message as Record<string, unknown> | undefined;
+        content = typeof message?.content === 'string' ? message.content : '';
+      }
+    }
 
     if (!content.trim()) {
       throw new LLMProviderError(`${this.id} returned empty completion text`, {
@@ -426,23 +501,168 @@ export class GroqProvider extends OpenAICompatibleProvider {
   }
 }
 
+export const OPENROUTER_DEFAULT_EMBEDDING_MODEL = 'nvidia/nemotron-3.5-embed-1b:free';
+export const OPENROUTER_DEFAULT_EMBEDDING_DIMENSIONS = 128;
+
 export class OpenRouterProvider extends OpenAICompatibleProvider {
   readonly id = 'openrouter';
   readonly name = 'OpenRouter';
   protected readonly endpointUrl = 'https://openrouter.ai/api/v1/chat/completions';
+  protected readonly embeddingsEndpointUrl = 'https://openrouter.ai/api/v1/embeddings';
   protected override readonly extraHeaders = {
     'HTTP-Referer': 'https://brokerforge.local',
     'X-Title': 'BrokerForge AI Broker',
   };
 
+  private readonly embeddingModel: string;
+  private readonly embeddingDimensions: number;
+  private readonly maxEmbeddingCacheSize: number;
+  private readonly embeddingCache = new Map<string, number[]>();
+
+  protected override getExtraRequestFields(): Record<string, unknown> {
+    return {
+      reasoning: { enabled: false },
+    };
+  }
+
   constructor(opts: ProviderOptions = {}) {
     super({
       keys: opts.keys ?? parseProviderKeys('OPENROUTER_API_KEYS'),
-      defaultModel: opts.model ?? 'openrouter/free',
+      defaultModel: opts.model ?? (process.env.OPENROUTER_MODEL?.trim() || 'openrouter/free'),
       timeoutMs: opts.timeoutMs ?? 25_000,
       cooldownMs: opts.cooldownMs,
       fetchFn: opts.fetchFn,
     });
+    this.embeddingModel = opts.embeddingModel ?? OPENROUTER_DEFAULT_EMBEDDING_MODEL;
+    this.embeddingDimensions = opts.embeddingDimensions ?? OPENROUTER_DEFAULT_EMBEDDING_DIMENSIONS;
+    this.maxEmbeddingCacheSize = Math.max(16, opts.maxEmbeddingCacheSize ?? 2048);
+  }
+
+  private normalizeEmbeddingInput(text: string): string {
+    return text.trim().replace(/\s+/g, ' ');
+  }
+
+  private computeEmbeddingCacheKey(normalizedText: string): string {
+    return crypto
+      .createHash('sha256')
+      .update(`${this.embeddingModel}:${this.embeddingDimensions}:${normalizedText}`)
+      .digest('hex');
+  }
+
+  private setCachedEmbedding(cacheKey: string, vec: number[]): void {
+    if (this.embeddingCache.has(cacheKey)) {
+      this.embeddingCache.delete(cacheKey);
+    }
+    this.embeddingCache.set(cacheKey, vec);
+    while (this.embeddingCache.size > this.maxEmbeddingCacheSize) {
+      const oldestKey = this.embeddingCache.keys().next().value;
+      if (!oldestKey) break;
+      this.embeddingCache.delete(oldestKey);
+    }
+  }
+
+  async embedText(text: string): Promise<number[]> {
+    const [vec] = await this.embedTexts([text]);
+    return vec;
+  }
+
+  async embedTexts(texts: string[]): Promise<number[][]> {
+    if (texts.length === 0) return [];
+
+    const itemKeys: string[] = [];
+    const uncachedOrder: Array<{ cacheKey: string; apiInput: string }> = [];
+    const seenUncached = new Set<string>();
+
+    for (const rawText of texts) {
+      const normalized = this.normalizeEmbeddingInput(rawText);
+      const cacheKey = this.computeEmbeddingCacheKey(normalized);
+      itemKeys.push(cacheKey);
+      if (!this.embeddingCache.has(cacheKey) && !seenUncached.has(cacheKey)) {
+        seenUncached.add(cacheKey);
+        uncachedOrder.push({ cacheKey, apiInput: normalized || ' ' });
+      }
+    }
+
+    if (uncachedOrder.length > 0) {
+      const { value: vectors } = await this.runWithKeyRotation(async (apiKey) => {
+        const res = await this.fetchJsonWithTimeout(this.embeddingsEndpointUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${apiKey}`,
+            ...this.extraHeaders,
+          },
+          body: JSON.stringify({
+            model: this.embeddingModel,
+            input:
+              uncachedOrder.length === 1
+                ? uncachedOrder[0].apiInput
+                : uncachedOrder.map((u) => u.apiInput),
+            dimensions: this.embeddingDimensions,
+          }),
+        });
+
+        if (!res.ok) {
+          throw this.classifyHttpFailure(res.status, res.rawText);
+        }
+
+        const rawData = res.json.data;
+        if (!Array.isArray(rawData) || rawData.length < uncachedOrder.length) {
+          throw new LLMProviderError(
+            `${this.id} embeddings response missing data entries (expected ${uncachedOrder.length}, got ${Array.isArray(rawData) ? rawData.length : 0})`,
+            {
+              providerId: this.id,
+              statusCode: 502,
+              retryable: true,
+            }
+          );
+        }
+
+        const ordered = new Array<number[]>(uncachedOrder.length);
+        for (let i = 0; i < rawData.length; i++) {
+          const entry = rawData[i] as Record<string, unknown> | undefined;
+          const idx = typeof entry?.index === 'number' ? entry.index : i;
+          if (idx < 0 || idx >= uncachedOrder.length) continue;
+
+          const rawVec = entry?.embedding;
+          if (
+            !Array.isArray(rawVec) ||
+            rawVec.length < this.embeddingDimensions ||
+            !rawVec.every((n) => typeof n === 'number' && Number.isFinite(n))
+          ) {
+            throw new LLMProviderError(
+              `${this.id} returned invalid embedding vector at index ${idx} (len=${Array.isArray(rawVec) ? rawVec.length : 0})`,
+              {
+                providerId: this.id,
+                statusCode: 502,
+                retryable: true,
+              }
+            );
+          }
+
+          const sliced = (rawVec as number[]).slice(0, this.embeddingDimensions);
+          ordered[idx] = l2Normalize(sliced);
+        }
+
+        for (let i = 0; i < uncachedOrder.length; i++) {
+          if (!ordered[i]) {
+            throw new LLMProviderError(`${this.id} embeddings response omitted index ${i}`, {
+              providerId: this.id,
+              statusCode: 502,
+              retryable: true,
+            });
+          }
+        }
+
+        return ordered;
+      });
+
+      for (let i = 0; i < uncachedOrder.length; i++) {
+        this.setCachedEmbedding(uncachedOrder[i].cacheKey, vectors[i]);
+      }
+    }
+
+    return itemKeys.map((key) => [...this.embeddingCache.get(key)!]);
   }
 }
 
@@ -781,7 +1001,11 @@ export class DeterministicFallbackProvider implements LLMProvider {
   }
 
   async embedText(text: string): Promise<number[]> {
-    return computeTextEmbedding64(text);
+    return computeTextEmbedding128(text);
+  }
+
+  async embedTexts(texts: string[]): Promise<number[][]> {
+    return texts.map((text) => computeTextEmbedding128(text));
   }
 
   async healthCheck(): Promise<LLMProviderHealth> {

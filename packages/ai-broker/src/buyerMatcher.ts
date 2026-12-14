@@ -9,12 +9,13 @@ import {
   redactIdeaToTeaser,
 } from '@brokerforge/shared';
 import { z } from 'zod';
-import { createLLMRouterFromEnv } from './router.js';
-import { computeCombinedTextSimilarity, computeTextEmbedding64 } from './similarity.js';
+import { createLLMRouterFromEnv, LLMRouter } from './router.js';
+import { computeCombinedTextSimilarity, computeTextEmbedding128 } from './similarity.js';
 
 export interface DiscoverAndMatchInput {
   request: BuyerDiscoveryRequest;
   vaultIdeas: VaultIdea[];
+  goalEmbedding?: number[];
   limit?: number;
   router?: LLMRouterInterface;
   allowFallback?: boolean;
@@ -128,7 +129,30 @@ export async function discoverAndMatch(
     });
   }
 
-  const goalEmbedding = computeTextEmbedding64(`${request.domain} ${request.goal}`);
+  const router =
+    input.router ??
+    createLLMRouterFromEnv({
+      includeFallback: input.allowFallback !== false,
+    });
+
+  const goalText = `${request.domain} ${request.goal}`;
+  let goalEmbedding: number[];
+  if (input.goalEmbedding && input.goalEmbedding.length > 0) {
+    goalEmbedding = input.goalEmbedding;
+  } else {
+    const maybeEmbedder = router as Partial<LLMRouter>;
+    if (typeof maybeEmbedder.embedText === 'function') {
+      try {
+        goalEmbedding = await maybeEmbedder.embedText(goalText);
+      } catch (err) {
+        if (input.allowFallback === false) throw err;
+        goalEmbedding = computeTextEmbedding128(goalText);
+      }
+    } else {
+      goalEmbedding = computeTextEmbedding128(goalText);
+    }
+  }
+
   const scored = eligibleIdeas
     .map((idea) => ({
       idea,
@@ -141,7 +165,6 @@ export async function discoverAndMatch(
     redactIdeaToTeaser(entry.idea, entry.fitScore)
   );
 
-  const router = input.router ?? createLLMRouterFromEnv();
   let discoverySummary = '';
   let recommendedAsset: DesiredAssetType = request.desiredAsset;
   let providerUsed = 'deterministic-fallback';

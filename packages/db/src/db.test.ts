@@ -34,14 +34,59 @@ describe('@brokerforge/db integration', () => {
     expect(second.jurySubmissionsSeeded).toBeGreaterThanOrEqual(1);
   });
 
-  it('finds semantically similar vault ideas via pgvector cosine distance', async () => {
+  it('finds semantically similar vault ideas via 128-dim pgvector cosine distance', async () => {
+    const { actor: vectorIdeator } = await actorsRepo.create({
+      handle: `test_vitest_vector_ideator_${Date.now()}`,
+      displayName: 'Test Vitest Vector Ideator',
+      actorKind: 'human',
+      roles: ['ideator'],
+      level: 'L2',
+    });
+
+    const title = 'Deterministic Ephemeral Pgvector Isolation Audit Ledger';
+    const problemStatement =
+      'Vector search unit tests need isolated 128-dim test embeddings without mutating seeded neural vault entries.';
+    const fullDescription =
+      'Creates a scoped clean-room vault record with deterministic 128-dimensional hashing vectors so pgvector cosine distance ranking can be verified repeatably.';
+
+    const createdIdea = await ideasRepo.create({
+      ideatorId: vectorIdeator.id,
+      title,
+      redactedSummary: 'Scoped 128-dim pgvector cosine similarity verification record.',
+      problemStatement,
+      fullDescription,
+      domain: 'devtools',
+      targetAudience: 'Database reliability engineers',
+      techHints: ['PostgreSQL', 'pgvector'],
+      noveltyScore: 86,
+      feasibilityScore: 90,
+      semanticUniquenessScore: 92,
+      antiSpamPassed: true,
+      auditRationale: 'Vector isolation test idea',
+      bountyStatus: 'conditional_bounty_issued',
+      conditionalBountyCredits: 120,
+      rawIdeaValuationUsd: 450,
+      suggestedBuildBudgetUsd: 1600,
+    });
+
     const matches = await ideasRepo.findSimilarByEmbedding(
-      'webhook HMAC signature replay dead-letter queue for APIs',
-      3
+      `${title} ${problemStatement} ${fullDescription}`,
+      5
     );
     expect(matches.length).toBeGreaterThan(0);
-    expect(matches[0].idea.id).toBe(SEED_IDS.ideas.devtoolsWebhookReplay);
-    expect(matches[0].similarity).toBeGreaterThan(0.1);
+    expect(matches[0].idea.id).toBe(createdIdea.id);
+    expect(matches[0].idea.embedding).toHaveLength(128);
+    expect(matches[0].similarity).toBeGreaterThan(0.9);
+  });
+
+  it('seeds genuine TypeScript HMAC-SHA256 verification and test code on buildCoreRelaySub', async () => {
+    const subs = await submissionsRepo.listByTask(SEED_IDS.tasks.buildCoreRelay);
+    const seeded = subs.find((s) => s.id === SEED_IDS.submissions.buildCoreRelaySub);
+    expect(seeded).toBeTruthy();
+    const files = (seeded?.deliverableArtifact as { files?: Record<string, string> })?.files ?? {};
+    expect(files['src/verifyWebhook.ts']).toContain('timingSafeEqual');
+    expect(files['src/verifyWebhook.ts']).not.toContain('/* timingSafeEqual */ return true;');
+    expect(files['src/verifyWebhook.test.ts']).toContain('describe(');
   });
 
   it('returns clean-room packets with zero peer worker identities', async () => {

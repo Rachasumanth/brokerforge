@@ -3,11 +3,13 @@ import type {
   ActorPublic,
   ActorRole,
   BlindIdeaTeaser,
+  BrokerChat,
+  BrokerChatMessage,
+  ChatReference,
   ComparisonBenchmark,
   CleanRoomTaskPacket,
   CreditsLedgerEntry,
   DesiredAssetType,
-  E2ESimulationEvent,
   FungibleTask,
   IdeaAuditResult,
   JuryConsensus,
@@ -102,6 +104,37 @@ async function request<T>(
   }
 
   return body as T;
+}
+
+async function requestBlob(
+  path: string,
+  options: RequestInit & { auth?: AuthContext } = {}
+): Promise<{ blob: Blob; filename: string }> {
+  const { auth, headers, ...rest } = options;
+  const reqHeaders = new Headers(headers);
+  if (!reqHeaders.has('Content-Type') && rest.body !== undefined) {
+    reqHeaders.set('Content-Type', 'application/json');
+  }
+  if (auth?.apiKey) {
+    reqHeaders.set('x-api-key', auth.apiKey);
+  } else if (auth?.actorId) {
+    reqHeaders.set('x-actor-id', auth.actorId);
+  }
+  const apiBase = getApiBaseUrl();
+  const res = await fetch(`${apiBase}${path}`, {
+    ...rest,
+    headers: reqHeaders,
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new ApiError(text || `Download failed (${res.status})`, res.status);
+  }
+  const disp = res.headers.get('content-disposition') || '';
+  const match = disp.match(/filename="?([^"]+)"?/i);
+  const filename = match?.[1] || 'download';
+  const blob = await res.blob();
+  return { blob, filename };
 }
 
 export interface HealthResponse {
@@ -221,25 +254,14 @@ export interface OssTicketsResponse {
   tickets: OssTicket[];
 }
 
-export interface E2ESimulationRunResponse {
-  events: E2ESimulationEvent[];
-  summary?: {
-    passed?: boolean;
-    durationMs?: number;
-    rail?: string;
-    ideaId?: string;
-    projectId?: string;
-    taskCount?: number;
-    aiEmployeeTasksExecuted?: number;
-    externalWorkerTasksCompleted?: number;
-    juryVotesCast?: number;
-    onChainTokenId?: string | null;
-    lockTxHash?: string | null;
-    releaseTxHash?: string | null;
-    mintTxHash?: string | null;
-    [key: string]: unknown;
-  };
-  artifacts?: Record<string, unknown>;
+export interface SandboxVerificationResponse {
+  runId: string;
+  passed: boolean;
+  exitCode: number;
+  durationMs: number;
+  logs: string[];
+  summary: string;
+  testResults: Record<string, unknown>;
 }
 
 export interface BrokerSummaryResponse {
@@ -254,14 +276,26 @@ export interface BrokerSummaryResponse {
   chainId: number | null;
 }
 
+export interface IncomingChatAttachment {
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
+  dataBase64?: string;
+  textContent?: string;
+}
+
 export interface BrokerChatResponse {
+  chatId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+  chat: BrokerChat;
+  messages: BrokerChatMessage[];
   reply: string;
   intent:
     | 'discover_ideas'
     | 'compare_benchmark'
     | 'audit_idea'
     | 'worker_queue'
-    | 'run_e2e_sim'
     | 'general_qa';
   providerUsed: string;
   payload: {
@@ -285,7 +319,7 @@ export interface BrokerChatResponse {
     tasks?: CleanRoomTaskPacket[];
     ossTickets?: OssTicket[];
     juryQueueCount?: number;
-    simConfig?: { domain: string; budgetUsd: number; useEvm: boolean };
+    citations?: ChatReference[];
     stats?: {
       vaultIdeasCount: number;
       openTasksCount: number;
@@ -296,6 +330,15 @@ export interface BrokerChatResponse {
   };
 }
 
+export interface BuyerCatalogResponse {
+  domains: Array<{ domain: string; count: number }>;
+  totalCount: number;
+  totalCatalogCount: number;
+  limit: number;
+  offset: number;
+  teasers: BlindIdeaTeaser[];
+}
+
 export const api = {
   // Health, Broker Chat & Benchmark
   getHealth: () => request<HealthResponse>('/health'),
@@ -303,20 +346,92 @@ export const api = {
   getBrokerSummary: (auth?: AuthContext) =>
     request<BrokerSummaryResponse>('/api/broker/summary', { auth }),
 
+  listBrokerChats: (searchQuery?: string, auth?: AuthContext) => {
+    const qs = searchQuery?.trim() ? `?q=${encodeURIComponent(searchQuery.trim())}` : '';
+    return request<{ chats: BrokerChat[]; actorId: string }>(`/api/broker/chats${qs}`, { auth });
+  },
+
+  createBrokerChat: (title?: string, auth?: AuthContext) =>
+    request<{ chat: BrokerChat; messages: BrokerChatMessage[] }>('/api/broker/chats', {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+      auth,
+    }),
+
+  getBrokerChat: (chatId: string, auth?: AuthContext) =>
+    request<{ chat: BrokerChat; messages: BrokerChatMessage[] }>(`/api/broker/chats/${chatId}`, {
+      auth,
+    }),
+
+  updateBrokerChat: (
+    chatId: string,
+    patch: { title?: string; pinned?: boolean; enableShare?: boolean },
+    auth?: AuthContext
+  ) =>
+    request<{ chat: BrokerChat }>(`/api/broker/chats/${chatId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+      auth,
+    }),
+
+  deleteBrokerChat: (chatId: string, auth?: AuthContext) =>
+    request<{ deleted: boolean; chatId: string }>(`/api/broker/chats/${chatId}`, {
+      method: 'DELETE',
+      auth,
+    }),
+
+  getSharedBrokerChat: (shareToken: string) =>
+    request<{ chat: BrokerChat; ownerDisplayName: string; messages: BrokerChatMessage[] }>(
+      `/api/broker/share/${encodeURIComponent(shareToken)}`
+    ),
+
+  setChatMessageFeedback: (
+    messageId: string,
+    feedback: 'up' | 'down' | null,
+    auth?: AuthContext
+  ) =>
+    request<{ message: BrokerChatMessage }>(`/api/broker/messages/${messageId}/feedback`, {
+      method: 'POST',
+      body: JSON.stringify({ feedback }),
+      auth,
+    }),
+
+  exportBrokerChat: (
+    chatId: string,
+    format: 'pdf' | 'docx' | 'md',
+    auth?: AuthContext
+  ) =>
+    requestBlob(`/api/broker/chats/${chatId}/export?format=${format}`, {
+      method: 'GET',
+      auth,
+    }),
+
+  listBrokerReferences: (searchQuery?: string, auth?: AuthContext) => {
+    const qs = searchQuery?.trim() ? `?q=${encodeURIComponent(searchQuery.trim())}` : '';
+    return request<{ references: ChatReference[] }>(`/api/broker/references${qs}`, { auth });
+  },
+
   chatWithBroker: (
     payload: {
+      chatId?: string;
+      editFromMessageId?: string;
+      regenerateMessageId?: string;
       message: string;
       history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      attachments?: IncomingChatAttachment[];
+      references?: ChatReference[];
       desiredAsset?: DesiredAssetType;
       budgetUsd?: number;
       domain?: string;
     },
-    auth?: AuthContext
+    auth?: AuthContext,
+    signal?: AbortSignal
   ) =>
     request<BrokerChatResponse>('/api/broker/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
       auth,
+      signal,
     }),
 
   compareBenchmark: (payload: {
@@ -367,16 +482,23 @@ export const api = {
       auth,
     }),
 
+  loginActor: (payload: { apiKey?: string; actorId?: string; handle?: string }) =>
+    request<{ actor: ActorPublic; token: string }>('/api/actors/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   // Buyer Deal Room
   getBuyerCredits: (auth: AuthContext) =>
     request<BuyerCreditsResponse>('/api/buyer/credits', { auth }),
 
   topupBuyerCredits: (
-    payload: { actorId: string; creditsAmount: number; planName?: string },
+    payload: { actorId: string; usdcAmount?: number; creditsAmount?: number; planName?: string },
     auth?: AuthContext
   ) =>
     request<{
       entry: CreditsLedgerEntry;
+      usdcDebitEntry?: CreditsLedgerEntry;
       balanceCredits: number;
       balanceUsdc: number;
     }>('/api/buyer/credits/topup', {
@@ -384,6 +506,35 @@ export const api = {
       body: JSON.stringify(payload),
       auth,
     }),
+
+  claimLocalUsdcFaucet: (
+    payload: { actorId: string; amountUsdc: number },
+    auth?: AuthContext
+  ) =>
+    request<{
+      entry: CreditsLedgerEntry;
+      txHash: string;
+      balanceUsdc: number;
+      balanceCredits: number;
+    }>('/api/buyer/usdc/faucet', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      auth,
+    }),
+
+  getBuyerCatalog: (
+    params: { domain?: string; q?: string; maxCredits?: number; limit?: number; offset?: number } = {},
+    auth?: AuthContext
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.domain) qs.set('domain', params.domain);
+    if (params.q) qs.set('q', params.q);
+    if (params.maxCredits !== undefined) qs.set('maxCredits', String(params.maxCredits));
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<BuyerCatalogResponse>(`/api/buyer/catalog${suffix}`, { auth });
+  },
 
   discoverIdeas: (
     payload: {
@@ -393,6 +544,7 @@ export const api = {
       timelineDays: number;
       domain: string;
       desiredAsset: DesiredAssetType;
+      limit?: number;
     },
     auth?: AuthContext
   ) =>
@@ -441,12 +593,31 @@ export const api = {
 
   settleProject: (
     projectId: string,
-    payload?: { useEvm?: boolean },
     auth?: AuthContext
   ) =>
     request<SettleProjectResponse>(`/api/buyer/projects/${projectId}/settle`, {
       method: 'POST',
-      body: JSON.stringify({ forceOffchain: payload?.useEvm === false }),
+      body: JSON.stringify({}),
+      auth,
+    }),
+
+  cancelProject: (projectId: string, auth?: AuthContext) =>
+    request<{ project: Project; refundedUsdc: number; balanceUsdc: number }>(
+      `/api/buyer/projects/${projectId}/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+        auth,
+      }
+    ),
+
+  exportProjectBundle: (
+    projectId: string,
+    format: 'json' | 'md',
+    auth?: AuthContext
+  ) =>
+    requestBlob(`/api/buyer/projects/${projectId}/export?format=${format}`, {
+      method: 'GET',
       auth,
     }),
 
@@ -480,6 +651,45 @@ export const api = {
       Array.isArray(r) ? r : r.ideas
     ),
 
+  extractIdeaDocument: (payload: IncomingChatAttachment, auth?: AuthContext) =>
+    request<{
+      extractedText: string;
+      suggestedDraft: {
+        title: string;
+        problemStatement: string;
+        fullDescription: string;
+      };
+    }>('/api/ideas/extract-document', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      auth,
+    }),
+
+  updateIdea: (
+    ideaId: string,
+    payload: {
+      ideatorId: string;
+      title: string;
+      problemStatement: string;
+      fullDescription: string;
+      domain: string;
+      targetAudience: string;
+      techHints: string[];
+    },
+    auth?: AuthContext
+  ) =>
+    request<SubmitIdeaResponse>(`/api/ideas/${ideaId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+      auth,
+    }),
+
+  deleteIdea: (ideaId: string, auth?: AuthContext) =>
+    request<{ deleted: boolean; ideaId: string }>(`/api/ideas/${ideaId}`, {
+      method: 'DELETE',
+      auth,
+    }),
+
   // Worker Clean-Room Dispatch
   getAvailableTasks: (
     params: { taskKind?: TaskKind | 'all'; allRoles?: boolean } = {},
@@ -501,14 +711,39 @@ export const api = {
   },
 
   getMyTasks: (auth: AuthContext) =>
-    request<{ tasks: CleanRoomTaskPacket[] } | CleanRoomTaskPacket[]>('/api/tasks/mine', {
+    request<{ tasks: CleanRoomTaskPacket[]; submissionsByTaskId?: Record<string, TaskSubmission[]> } | CleanRoomTaskPacket[]>(
+      '/api/tasks/mine',
+      { auth }
+    ).then((r) => (Array.isArray(r) ? r : r.tasks)),
+
+  getMyTasksWithSubmissions: (auth: AuthContext) =>
+    request<{
+      tasks: CleanRoomTaskPacket[];
+      submissionsByTaskId?: Record<string, TaskSubmission[]>;
+    }>('/api/tasks/mine', { auth }),
+
+  releaseTask: (taskId: string, auth: AuthContext) =>
+    request<{ task: CleanRoomTaskPacket }>(`/api/tasks/${taskId}/release`, {
+      method: 'POST',
+      body: JSON.stringify({}),
       auth,
-    }).then((r) => (Array.isArray(r) ? r : r.tasks)),
+    }),
 
   claimTask: (taskId: string, auth: AuthContext) =>
     request<{ task: CleanRoomTaskPacket }>(`/api/tasks/${taskId}/claim`, {
       method: 'POST',
       body: JSON.stringify({ workerActorId: auth.actorId }),
+      auth,
+    }),
+
+  verifyTaskSandbox: (
+    taskId: string,
+    deliverableArtifact: Record<string, unknown>,
+    auth?: AuthContext
+  ) =>
+    request<SandboxVerificationResponse>(`/api/tasks/${taskId}/verify-sandbox`, {
+      method: 'POST',
+      body: JSON.stringify({ deliverableArtifact }),
       auth,
     }),
 
@@ -518,12 +753,14 @@ export const api = {
       workerActorId: string;
       summary: string;
       deliverableArtifact: Record<string, unknown>;
-      testResults: Record<string, unknown>;
-      sandboxLogs: string[];
     },
     auth?: AuthContext
   ) =>
-    request<{ task: CleanRoomTaskPacket; submission: TaskSubmission }>(
+    request<{
+      task: CleanRoomTaskPacket;
+      submission: TaskSubmission;
+      sandbox: SandboxVerificationResponse;
+    }>(
       `/api/tasks/${taskId}/submit`,
       {
         method: 'POST',
@@ -533,8 +770,13 @@ export const api = {
     ),
 
   // Jury & OSS Proving Ground
-  getJuryQueue: (auth?: AuthContext) =>
-    request<JuryQueueResponse>('/api/jury/queue', { auth }),
+  getJuryQueue: (
+    auth?: AuthContext,
+    statusFilter?: 'pending' | 'all' | 'approved' | 'revision_requested'
+  ) => {
+    const qs = statusFilter && statusFilter !== 'pending' ? `?status=${statusFilter}` : '';
+    return request<JuryQueueResponse>(`/api/jury/queue${qs}`, { auth });
+  },
 
   castJuryVote: (
     payload: {
@@ -562,125 +804,45 @@ export const api = {
       auth,
     }),
 
+  releaseOssTicket: (ticketId: string, auth: AuthContext) =>
+    request<{ ticket: OssTicket }>(`/api/oss/tickets/${ticketId}/release`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+      auth,
+    }),
+
   submitOssTicket: (
     ticketId: string,
-    payload: { actorId: string; submissionPrUrl: string; notes?: string },
+    payload: {
+      actorId: string;
+      submissionPrUrl?: string;
+      patchContent?: string;
+      files?: Record<string, string>;
+      summary?: string;
+      notes?: string;
+    },
     auth?: AuthContext
   ) =>
     request<{
       ticket: OssTicket;
       actor?: ActorPublic;
+      approved: boolean;
       xpAwarded?: number;
       leveledUp?: boolean;
       aiReviewNotes?: string;
+      providerUsed?: string;
+      checkedCriteria?: string[];
     }>(`/api/oss/tickets/${ticketId}/submit`, {
       method: 'POST',
       body: JSON.stringify(payload),
       auth,
     }),
 
-  // Live E2E Agent Simulator
-  runE2ESimulation: (
-    payload?: { useEvm?: boolean; domain?: string; budgetUsd?: number },
-    auth?: AuthContext
-  ) =>
-    request<E2ESimulationRunResponse>('/api/simulator/run', {
-      method: 'POST',
-      body: JSON.stringify({
-        domain: payload?.domain,
-        budgetUsd: payload?.budgetUsd,
-        forceOffchain: payload?.useEvm === false,
-      }),
-      auth,
-    }),
-
-  streamE2ESimulation: async (
-    payload: { useEvm?: boolean; domain?: string; budgetUsd?: number },
-    onEvent: (event: E2ESimulationEvent) => void,
-    auth?: AuthContext
-  ): Promise<E2ESimulationRunResponse> => {
-    const headers = new Headers({
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    });
-    if (auth?.apiKey) headers.set('x-api-key', auth.apiKey);
-    else if (auth?.actorId) headers.set('x-actor-id', auth.actorId);
-
-    const apiBase = getApiBaseUrl();
-    const res = await fetch(`${apiBase}/api/simulator/run?stream=true`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        domain: payload.domain,
-        budgetUsd: payload.budgetUsd,
-        forceOffchain: payload.useEvm === false,
-      }),
-      cache: 'no-store',
-    });
-
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw new ApiError(txt || `Simulation failed (${res.status})`, res.status);
-    }
-
-    const ct = res.headers.get('content-type') || '';
-    if (!ct.includes('text/event-stream') || !res.body) {
-      const json = (await res.json()) as E2ESimulationRunResponse;
-      for (const ev of json.events || []) onEvent(ev);
-      return json;
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const events: E2ESimulationEvent[] = [];
-    let finalSummary: E2ESimulationRunResponse | null = null;
-    let streamError: string | null = null;
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const blocks = buffer.split('\n\n');
-      buffer = blocks.pop() ?? '';
-
-      for (const block of blocks) {
-        const lines = block.split('\n');
-        let eventName = 'message';
-        const dataLines: string[] = [];
-        for (const line of lines) {
-          if (line.startsWith('event:')) eventName = line.slice(6).trim();
-          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-        }
-        if (dataLines.length === 0) continue;
-        try {
-          const parsed = JSON.parse(dataLines.join('\n'));
-          if (eventName === 'error' && parsed && typeof parsed.error === 'string') {
-            streamError = parsed.error;
-          } else if (
-            eventName === 'complete' ||
-            eventName === 'done' ||
-            ('events' in parsed && 'summary' in parsed)
-          ) {
-            finalSummary = parsed as E2ESimulationRunResponse;
-          } else if ('stage' in parsed && 'step' in parsed) {
-            const ev = parsed as E2ESimulationEvent;
-            events.push(ev);
-            onEvent(ev);
-          }
-        } catch {
-          // skip malformed chunk
-        }
-      }
-    }
-
-    if (streamError) {
-      throw new ApiError(streamError, 500);
-    }
-    if (finalSummary) return finalSummary;
-    return {
-      events,
-      summary: { passed: events.every((e) => e.status !== 'failed') },
-    };
-  },
+  getAuthMe: (auth?: AuthContext) =>
+    request<{
+      actor: ActorPublic;
+      authMethod: string;
+      balanceCredits: number;
+      balanceUsdc: number;
+    }>('/api/auth/me', { auth }),
 };

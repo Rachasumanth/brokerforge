@@ -11,7 +11,6 @@ import { registerBuyerRoutes } from './routes/buyer.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerIdeaRoutes } from './routes/ideas.js';
 import { registerJuryRoutes } from './routes/jury.js';
-import { registerSimulatorRoutes } from './routes/simulator.js';
 import { registerTaskRoutes } from './routes/tasks.js';
 
 export async function buildServer(): Promise<FastifyInstance> {
@@ -20,6 +19,7 @@ export async function buildServer(): Promise<FastifyInstance> {
 
   const app = Fastify({
     logger: process.env.NODE_ENV !== 'test',
+    bodyLimit: 12 * 1024 * 1024,
   });
 
   await app.register(cors, {
@@ -90,7 +90,6 @@ export async function buildServer(): Promise<FastifyInstance> {
   await registerJuryRoutes(app);
   await registerBenchmarkRoutes(app);
   await registerBrokerRoutes(app);
-  await registerSimulatorRoutes(app);
 
   return app;
 }

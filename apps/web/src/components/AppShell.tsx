@@ -114,7 +114,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       mobileLabel: 'API',
       icon: Terminal,
       badge: null as string | null,
-      dataLine: `${actors.length} actors · SSE`,
+      dataLine: `${actors.length} actors · x-api-key`,
     },
   ];
 

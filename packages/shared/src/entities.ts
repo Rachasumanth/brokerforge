@@ -303,3 +303,56 @@ export const ComparisonBenchmarkSchema = z.object({
   recommendationSummary: z.string(),
 });
 export type ComparisonBenchmark = z.infer<typeof ComparisonBenchmarkSchema>;
+
+export const ChatAttachmentMetaSchema = z.object({
+  id: z.string(),
+  name: z.string().min(1).max(240),
+  mimeType: z.string().min(1).max(160),
+  sizeBytes: z.number().int().min(0),
+  kind: z.enum(['image', 'document', 'code', 'text']),
+  previewDataUrl: z.string().optional(),
+  extractedTextSnippet: z.string().optional(),
+});
+export type ChatAttachmentMeta = z.infer<typeof ChatAttachmentMetaSchema>;
+
+export const ChatReferenceKindSchema = z.enum(['idea', 'project', 'task', 'oss_ticket']);
+export type ChatReferenceKind = z.infer<typeof ChatReferenceKindSchema>;
+
+export const ChatReferenceSchema = z.object({
+  kind: ChatReferenceKindSchema,
+  id: z.string().uuid(),
+  label: z.string(),
+  sublabel: z.string().optional(),
+  href: z.string().optional(),
+});
+export type ChatReference = z.infer<typeof ChatReferenceSchema>;
+
+export const BrokerChatSchema = z.object({
+  id: z.string().uuid(),
+  actorId: z.string().uuid(),
+  title: z.string().min(1).max(200),
+  pinned: z.boolean(),
+  shareToken: z.string().nullable(),
+  messageCount: z.number().int().min(0).optional(),
+  lastMessagePreview: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type BrokerChat = z.infer<typeof BrokerChatSchema>;
+
+export const BrokerChatMessageSchema = z.object({
+  id: z.string().uuid(),
+  chatId: z.string().uuid(),
+  seq: z.number().int().min(1),
+  role: z.enum(['user', 'assistant']),
+  content: z.string(),
+  providerUsed: z.string().nullable(),
+  intent: z.string().nullable(),
+  attachments: z.array(ChatAttachmentMetaSchema).default([]),
+  references: z.array(ChatReferenceSchema).default([]),
+  payload: z.record(z.unknown()).default({}),
+  feedback: z.enum(['up', 'down']).nullable(),
+  editedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type BrokerChatMessage = z.infer<typeof BrokerChatMessageSchema>;

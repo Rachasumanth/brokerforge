@@ -20,18 +20,15 @@ export function tokenizeNormalized(text: string, dropStopWords = false): string[
   return raw.filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
 }
 
-/**
- * Computes a deterministic 64-dimensional unit embedding aligned with `@brokerforge/db`.
- */
-export function computeTextEmbedding64(text: string): number[] {
-  const vec = new Array<number>(64).fill(0);
+function computeHashedEmbedding(text: string, dims: number): number[] {
+  const vec = new Array<number>(dims).fill(0);
   const tokens = tokenizeNormalized(text, false);
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const h = crypto.createHash('sha256').update(token).digest();
-    const idx1 = h[0] % 64;
-    const idx2 = h[1] % 64;
+    const idx1 = h[0] % dims;
+    const idx2 = h[1] % dims;
     const sign1 = (h[2] & 1) === 0 ? 1 : -1;
     const sign2 = (h[3] & 1) === 0 ? 1 : -1;
     vec[idx1] += sign1 * 1.0;
@@ -40,12 +37,41 @@ export function computeTextEmbedding64(text: string): number[] {
     if (i + 1 < tokens.length) {
       const bigram = `${token}_${tokens[i + 1]}`;
       const hb = crypto.createHash('sha256').update(bigram).digest();
-      vec[hb[0] % 64] += ((hb[1] & 1) === 0 ? 1 : -1) * 0.75;
+      vec[hb[0] % dims] += ((hb[1] & 1) === 0 ? 1 : -1) * 0.75;
     }
   }
 
   const norm = Math.sqrt(vec.reduce((acc, v) => acc + v * v, 0)) || 1;
   return vec.map((v) => Number((v / norm).toFixed(6)));
+}
+
+/**
+ * L2-normalizes a vector to unit Euclidean length.
+ */
+export function l2Normalize(vec: number[]): number[] {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    sumSq += vec[i] * vec[i];
+  }
+  const norm = Math.sqrt(sumSq);
+  if (!Number.isFinite(norm) || norm === 0) {
+    return vec.map(() => 0);
+  }
+  return vec.map((v) => v / norm);
+}
+
+/**
+ * Computes a deterministic 64-dimensional unit embedding aligned with `@brokerforge/db`.
+ */
+export function computeTextEmbedding64(text: string): number[] {
+  return computeHashedEmbedding(text, 64);
+}
+
+/**
+ * Computes a deterministic 128-dimensional unit embedding aligned with `@brokerforge/db`.
+ */
+export function computeTextEmbedding128(text: string): number[] {
+  return computeHashedEmbedding(text, 128);
 }
 
 /**
@@ -100,11 +126,14 @@ export function computeCombinedTextSimilarity(
   textB: string,
   embeddingB?: number[] | null
 ): number {
-  const vecB = embeddingB && embeddingB.length > 0 ? embeddingB : computeTextEmbedding64(textB);
+  const fallbackVecB =
+    embeddingA.length === 128 ? computeTextEmbedding128(textB) : computeTextEmbedding64(textB);
+  const vecB =
+    embeddingB && embeddingB.length === embeddingA.length ? embeddingB : fallbackVecB;
   const cos = cosineSimilarity(embeddingA, vecB);
   const jaccard = lexicalJaccardSimilarity(textA, textB);
-  // High lexical match boosts confidence even if 64-dim hash had collisions; cosine handles synonyms/structure.
-  const combined = Math.max(cos, 0.55 * cos + 0.45 * Math.min(1, jaccard * 1.35));
+  // Preserve strong neural cosine match while still catching exact/near lexical duplicates across hash/neural spaces.
+  const combined = Math.max(cos, jaccard, 0.55 * cos + 0.45 * Math.min(1, jaccard * 1.35));
   return Number(Math.max(0, Math.min(1, combined)).toFixed(4));
 }
 

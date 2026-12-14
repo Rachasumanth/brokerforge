@@ -236,7 +236,11 @@ export async function synthesizeJuryFeedback(
     .map((item, idx) => `(${idx + 1}) ${item}`)
     .join(' ')}`;
 
-  const router = input.router ?? createLLMRouterFromEnv();
+  const router =
+    input.router ??
+    createLLMRouterFromEnv({
+      includeFallback: input.allowFallback !== false,
+    });
   let synthesizedRevisionTicket = fallbackTicket;
   let cleanRoomRevisionPrompt = fallbackPrompt;
   let actionItems = fallbackItems;

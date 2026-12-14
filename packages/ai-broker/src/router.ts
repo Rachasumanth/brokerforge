@@ -20,7 +20,7 @@ import {
   NvidiaProvider,
   OpenRouterProvider,
 } from './providers.js';
-import { computeTextEmbedding64 } from './similarity.js';
+import { computeTextEmbedding128 } from './similarity.js';
 
 export interface CreateRouterOptions {
   loadEnv?: boolean;
@@ -107,7 +107,58 @@ export class LLMRouter implements LLMRouterInterface {
   }
 
   async embedText(text: string): Promise<number[]> {
-    return computeTextEmbedding64(text);
+    const errors: string[] = [];
+
+    for (const provider of this.providers) {
+      if (!this.isProviderEligible(provider)) continue;
+      if (typeof provider.embedText !== 'function') continue;
+      try {
+        return await provider.embedText(text);
+      } catch (err) {
+        errors.push(`${provider.id}: ${(err as Error).message}`);
+      }
+    }
+
+    if (this.fallbackProvider) {
+      return this.fallbackProvider.embedText
+        ? this.fallbackProvider.embedText(text)
+        : computeTextEmbedding128(text);
+    }
+
+    throw new Error(
+      `All LLM providers failed for text embedding: ${errors.join(' | ') || 'no embedding providers configured'}`
+    );
+  }
+
+  async embedTexts(texts: string[]): Promise<number[][]> {
+    if (texts.length === 0) return [];
+    const errors: string[] = [];
+
+    for (const provider of this.providers) {
+      if (!this.isProviderEligible(provider)) continue;
+      const withBatch = provider as LLMProvider & { embedTexts?: (t: string[]) => Promise<number[][]> };
+      if (typeof withBatch.embedTexts === 'function') {
+        try {
+          return await withBatch.embedTexts(texts);
+        } catch (err) {
+          errors.push(`${provider.id}: ${(err as Error).message}`);
+        }
+      } else if (typeof provider.embedText === 'function') {
+        try {
+          return await Promise.all(texts.map((t) => provider.embedText!(t)));
+        } catch (err) {
+          errors.push(`${provider.id}: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    if (this.fallbackProvider) {
+      return this.fallbackProvider.embedTexts(texts);
+    }
+
+    throw new Error(
+      `All LLM providers failed for batch embeddings: ${errors.join(' | ') || 'no embedding providers configured'}`
+    );
   }
 
   async getProviderHealth(): Promise<LLMProviderHealth[]> {

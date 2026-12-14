@@ -269,10 +269,12 @@ export async function decomposeAndRoute(
   const extraRedactedTerms = input.extraRedactedTerms ?? [];
 
   const targetTaskPoolUsd = Math.max(100, Math.round(request.budgetUsd * taskBudgetRatio));
-  const deterministicFallback = buildDeterministicPackets(request);
-
-  const router = input.router ?? createLLMRouterFromEnv();
-  let chosen = deterministicFallback;
+  const router =
+    input.router ??
+    createLLMRouterFromEnv({
+      includeFallback: input.allowFallback !== false,
+    });
+  let chosen: z.infer<typeof LlmDecompositionSchema>;
   let providerUsed = 'deterministic-fallback';
 
   try {
@@ -311,11 +313,14 @@ export async function decomposeAndRoute(
     providerUsed = llmRes.providerId;
   } catch (err) {
     if (input.allowFallback === false) throw err;
-    chosen = deterministicFallback;
+    chosen = buildDeterministicPackets(request);
     providerUsed = 'deterministic-fallback';
   }
 
-  const completedRawPackets = ensureAllFourRoles(chosen.packets, deterministicFallback.packets);
+  const completedRawPackets = ensureAllFourRoles(
+    chosen.packets,
+    buildDeterministicPackets(request).packets
+  );
   const weightSum =
     completedRawPackets.reduce((sum, p) => sum + (p.budgetShareWeight > 0 ? p.budgetShareWeight : 1), 0) ||
     1;

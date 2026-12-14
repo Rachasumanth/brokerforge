@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
   BlindIdeaTeaser,
+  ComparisonBenchmark,
   CreditsLedgerEntry,
   DesiredAssetType,
   FungibleTask,
@@ -12,19 +13,27 @@ import type {
   VaultIdea,
 } from '@brokerforge/shared';
 import {
+  BarChart3,
   Bot,
+  CheckCircle2,
   Coins,
+  Download,
+  Droplets,
   FileCode2,
+  FolderSearch,
   Lock,
   Play,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Unlock,
   User,
 } from 'lucide-react';
 import { useApp } from '@/components/AppContext';
+import { ArtifactFilesViewer } from '@/components/ArtifactFilesViewer';
 import {
   api,
+  BuyerCatalogResponse,
   CommissionProjectResponse,
   DiscoverResponse,
   ProjectDetailResponse,
@@ -58,7 +67,7 @@ const PROJECT_STAGES = [
 ] as const;
 
 export default function BuyerDealRoomPage() {
-  const { actors, activeActor, setActiveActorId, getAuthForActor } = useApp();
+  const { actors, activeActor, setActiveActorId, getAuthForActor, health } = useApp();
   const buyerActors = actors.filter((a) => a.roles.includes('buyer'));
   const effectiveBuyer =
     activeActor && activeActor.roles.includes('buyer')
@@ -72,6 +81,8 @@ export default function BuyerDealRoomPage() {
   const [balanceUsdc, setBalanceUsdc] = useState<number>(0);
   const [ledgerEntries, setLedgerEntries] = useState<CreditsLedgerEntry[]>([]);
   const [topupBusy, setTopupBusy] = useState<boolean>(false);
+  const [faucetBusy, setFaucetBusy] = useState<boolean>(false);
+  const [faucetNotice, setFaucetNotice] = useState<string | null>(null);
 
   // Discovery & Blind Match
   const [goal, setGoal] = useState<string>(
@@ -84,11 +95,23 @@ export default function BuyerDealRoomPage() {
   const [domain, setDomain] = useState<string>('devtools');
   const [desiredAsset, setDesiredAsset] = useState<DesiredAssetType>('polished_product');
   const [exclusiveLock, setExclusiveLock] = useState<boolean>(true);
+  const [discoverLimit, setDiscoverLimit] = useState<number>(6);
 
   const [discovery, setDiscovery] = useState<DiscoverResponse | null>(null);
   const [discoverBusy, setDiscoverBusy] = useState<boolean>(false);
   const [unlockBusyId, setUnlockBusyId] = useState<string | null>(null);
   const [unlockedIdea, setUnlockedIdea] = useState<VaultIdea | null>(null);
+
+  // Blind Vault Catalog Browser & Benchmark Comparison
+  const [catalog, setCatalog] = useState<BuyerCatalogResponse | null>(null);
+  const [catalogDomain, setCatalogDomain] = useState<string>('all');
+  const [catalogSearch, setCatalogSearch] = useState<string>('');
+  const [catalogOffset, setCatalogOffset] = useState<number>(0);
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(false);
+  const [benchmark, setBenchmark] = useState<ComparisonBenchmark | null>(null);
+  const [benchmarkBusy, setBenchmarkBusy] = useState<boolean>(false);
+  const [cancelBusy, setCancelBusy] = useState<boolean>(false);
+  const [exportBusy, setExportBusy] = useState<boolean>(false);
 
   // Projects & Live Pipeline
   const [projects, setProjects] = useState<Project[]>([]);
@@ -99,11 +122,35 @@ export default function BuyerDealRoomPage() {
 
   const [commissionBusy, setCommissionBusy] = useState<boolean>(false);
   const [settleBusy, setSettleBusy] = useState<boolean>(false);
-  const [useEvm, setUseEvm] = useState<boolean>(true);
   const [showLicenseModal, setShowLicenseModal] = useState<boolean>(false);
 
   const [loadingPage, setLoadingPage] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+
+  const loadCatalog = useCallback(async () => {
+    if (!effectiveBuyer?.id) return;
+    setCatalogLoading(true);
+    try {
+      const res = await api.getBuyerCatalog(
+        {
+          domain: catalogDomain === 'all' ? undefined : catalogDomain,
+          q: catalogSearch.trim() || undefined,
+          limit: 6,
+          offset: catalogOffset,
+        },
+        getAuthForActor(effectiveBuyer.id)
+      );
+      setCatalog(res);
+    } catch {
+      // ignore background catalog error
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, [effectiveBuyer?.id, catalogDomain, catalogSearch, catalogOffset, getAuthForActor]);
+
+  useEffect(() => {
+    loadCatalog();
+  }, [loadCatalog]);
 
   const loadBuyerState = useCallback(async () => {
     if (!effectiveBuyer?.id) return;
@@ -156,6 +203,7 @@ export default function BuyerDealRoomPage() {
     setSettleResult(null);
     setShowLicenseModal(false);
     setSelectedProjectId('');
+    setFaucetNotice(null);
     setError(null);
   }, [effectiveBuyer?.id]);
 
@@ -178,22 +226,47 @@ export default function BuyerDealRoomPage() {
     }
   }, [selectedProjectId, projects, effectiveBuyer?.id, loadProjectDetail]);
 
-  const handleTopup = async (amount: number, planName: string) => {
+  const handleTopup = async (usdcAmount: number, creditsAmount: number, planName: string) => {
     if (!effectiveBuyer?.id) return;
     setTopupBusy(true);
     setError(null);
+    setFaucetNotice(null);
     try {
       const res = await api.topupBuyerCredits(
-        { actorId: effectiveBuyer.id, creditsAmount: amount, planName },
+        { actorId: effectiveBuyer.id, usdcAmount, creditsAmount, planName },
         buyerAuth
       );
       setBalanceCredits(res.balanceCredits);
       setBalanceUsdc(res.balanceUsdc);
-      setLedgerEntries((prev) => [res.entry, ...prev]);
+      const newEntries = res.usdcDebitEntry ? [res.entry, res.usdcDebitEntry] : [res.entry];
+      setLedgerEntries((prev) => [...newEntries, ...prev]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Top-up failed');
     } finally {
       setTopupBusy(false);
+    }
+  };
+
+  const handleClaimLocalFaucet = async () => {
+    if (!effectiveBuyer?.id) return;
+    setFaucetBusy(true);
+    setError(null);
+    setFaucetNotice(null);
+    try {
+      const res = await api.claimLocalUsdcFaucet(
+        { actorId: effectiveBuyer.id, amountUsdc: 5000 },
+        buyerAuth
+      );
+      setBalanceUsdc(res.balanceUsdc);
+      setBalanceCredits(res.balanceCredits);
+      setLedgerEntries((prev) => [res.entry, ...prev]);
+      setFaucetNotice(
+        `Claimed +5,000 MockUSDC from local Hardhat faucet (tx ${res.txHash.slice(0, 12)}…).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Hardhat USDC faucet claim failed');
+    } finally {
+      setFaucetBusy(false);
     }
   };
 
@@ -211,6 +284,7 @@ export default function BuyerDealRoomPage() {
           timelineDays,
           domain,
           desiredAsset,
+          limit: discoverLimit,
         },
         buyerAuth
       );
@@ -278,7 +352,7 @@ export default function BuyerDealRoomPage() {
     setSettleBusy(true);
     setError(null);
     try {
-      const res = await api.settleProject(projectId, { useEvm }, buyerAuth);
+      const res = await api.settleProject(projectId, buyerAuth);
       setSettleResult(res);
       await loadBuyerState();
       await loadProjectDetail(projectId);
@@ -289,11 +363,87 @@ export default function BuyerDealRoomPage() {
     }
   };
 
+  const handleRunBenchmark = async () => {
+    setBenchmarkBusy(true);
+    setError(null);
+    try {
+      const res = await api.compareBenchmark({
+        budgetUsd: Math.max(100, budgetUsd),
+        domain: domain || 'saas',
+        productTier: budgetUsd >= 8000 ? 'enterprise' : budgetUsd >= 3500 ? 'growth' : 'mvp',
+      });
+      setBenchmark(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Benchmark failed');
+    } finally {
+      setBenchmarkBusy(false);
+    }
+  };
+
+  const handleCancelProject = async (projectId: string) => {
+    setCancelBusy(true);
+    setError(null);
+    try {
+      const res = await api.cancelProject(projectId, buyerAuth);
+      setFaucetNotice(
+        res.refundedUsdc > 0
+          ? `Project cancelled and $${res.refundedUsdc} USDC refunded to ledger.`
+          : 'Project cancelled.'
+      );
+      await loadBuyerState();
+      await loadProjectDetail(projectId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Cancel/refund failed');
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
+  const handleDownloadDeliverables = async (projectId: string, format: 'json' | 'md') => {
+    setExportBusy(true);
+    setError(null);
+    try {
+      const { blob, filename } = await api.exportProjectBundle(projectId, format, buyerAuth);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export deliverables failed');
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
   const activeProject = projectDetail?.project ?? projects.find((p) => p.id === selectedProjectId) ?? null;
   const activeTasks: FungibleTask[] = projectDetail?.tasks ?? [];
   const activeSubmissions: TaskSubmission[] = projectDetail?.submissions ?? [];
   const activeProvenance: ProvenanceCertificate | null =
     projectDetail?.provenance ?? settleResult?.provenance ?? null;
+
+  const nonCancelledTasks = activeTasks.filter((t) => t.status !== 'cancelled');
+  const approvedTasksCount = nonCancelledTasks.filter((t) => t.status === 'approved').length;
+  const totalNonCancelledTasks = nonCancelledTasks.length;
+  const allNonCancelledApproved =
+    totalNonCancelledTasks > 0 && nonCancelledTasks.every((t) => t.status === 'approved');
+  const isPolishedProduct = activeProject?.desiredAsset === 'polished_product';
+  const polishedReadyToSettle =
+    !isPolishedProduct ||
+    activeProject?.status === 'ready_for_settlement' ||
+    activeProject?.status === 'settled' ||
+    allNonCancelledApproved;
+  const settleBlockedReason =
+    !activeProject || !isPolishedProduct
+      ? undefined
+      : activeTasks.length === 0
+        ? 'Click "Commission & Decompose Build" before settling a polished product'
+        : !polishedReadyToSettle
+          ? `${approvedTasksCount}/${totalNonCancelledTasks} packets approved by L1 Jury — complete Worker & Jury review before settling`
+          : undefined;
 
   return (
     <div className="space-y-10">
@@ -344,33 +494,70 @@ export default function BuyerDealRoomPage() {
           />
         </MetricStrip>
 
-        <Card className="flex flex-col gap-4 px-6 py-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-0.5">
-            <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-              Subscription Credits Top-Up
+        <Card className="space-y-3 px-6 py-4">
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                Subscription Credits Top-Up (1 USDC = 10 Credits)
+              </div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">
+                Convert USDC treasury into Broker Credits for semantic vault discovery &amp; priority locks
+              </div>
             </div>
-            <div className="text-xs text-zinc-500 dark:text-zinc-400">
-              Instant ledger mint for semantic vault discovery &amp; priority locks
+            <div className="flex flex-wrap items-center gap-2.5">
+              {(topupBusy || faucetBusy) && (
+                <LoadingInline label={faucetBusy ? 'Minting MockUSDC...' : 'Converting...'} />
+              )}
+              {health?.evm?.chainId === 31337 && (
+                <button
+                  type="button"
+                  disabled={faucetBusy || topupBusy || !effectiveBuyer}
+                  onClick={handleClaimLocalFaucet}
+                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-50/80 px-3.5 py-2 font-mono text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/40"
+                >
+                  <Droplets className="h-3.5 w-3.5" />
+                  <span>Claim Local Hardhat Faucet (+5,000 MockUSDC)</span>
+                </button>
+              )}
+              {[
+                {
+                  usdcAmount: 25,
+                  creditsAmount: 250,
+                  label: '25 USDC → 250 Cr',
+                  plan: 'starter_pack',
+                },
+                {
+                  usdcAmount: 100,
+                  creditsAmount: 1000,
+                  label: '100 USDC → 1,000 Cr',
+                  plan: 'pro_subscription',
+                },
+                {
+                  usdcAmount: 500,
+                  creditsAmount: 5000,
+                  label: '500 USDC → 5,000 Cr',
+                  plan: 'enterprise_pool',
+                },
+              ].map((pkg) => (
+                <button
+                  key={pkg.plan}
+                  type="button"
+                  disabled={topupBusy || faucetBusy || !effectiveBuyer}
+                  onClick={() => handleTopup(pkg.usdcAmount, pkg.creditsAmount, pkg.plan)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2 font-mono text-xs font-medium text-zinc-900 transition hover:border-zinc-300 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:border-zinc-700 dark:hover:bg-zinc-800"
+                >
+                  <span>{pkg.label}</span>
+                </button>
+              ))}
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            {topupBusy && <LoadingInline label="Crediting..." />}
-            {[
-              { amount: 250, label: '+250 Cr', plan: 'starter_pack' },
-              { amount: 1000, label: '+1,000 Cr', plan: 'pro_subscription' },
-              { amount: 5000, label: '+5,000 Cr', plan: 'enterprise_pool' },
-            ].map((pkg) => (
-              <button
-                key={pkg.plan}
-                type="button"
-                disabled={topupBusy || !effectiveBuyer}
-                onClick={() => handleTopup(pkg.amount, pkg.plan)}
-                className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2 font-mono text-xs font-medium text-zinc-900 transition hover:border-zinc-300 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:hover:border-zinc-700 dark:hover:bg-zinc-800"
-              >
-                <span>{pkg.label}</span>
-              </button>
-            ))}
-          </div>
+
+          {faucetNotice && (
+            <div className="flex items-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-50/70 px-3.5 py-2 text-xs text-emerald-800 dark:border-emerald-500/30 dark:bg-emerald-950/30 dark:text-emerald-200">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+              <span>{faucetNotice}</span>
+            </div>
+          )}
         </Card>
       </div>
 
@@ -491,6 +678,36 @@ export default function BuyerDealRoomPage() {
                   className={cn(FIELD_CLASS, 'font-mono')}
                 />
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-zinc-500">Match Count:</span>
+                {[4, 6, 10].map((cnt) => (
+                  <button
+                    key={cnt}
+                    type="button"
+                    onClick={() => setDiscoverLimit(cnt)}
+                    className={cn(
+                      'rounded-lg px-2.5 py-1 font-mono text-[11px] transition',
+                      discoverLimit === cnt
+                        ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                        : 'border border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                    )}
+                  >
+                    {cnt}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={benchmarkBusy}
+                onClick={handleRunBenchmark}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                <span>{benchmarkBusy ? 'Benchmarking...' : 'Compare vs Upwork & Cursor'}</span>
+              </button>
             </div>
 
             <div className="space-y-2">
@@ -651,6 +868,193 @@ export default function BuyerDealRoomPage() {
         </Card>
       </div>
 
+      {/* Step 2.5: Benchmark Comparison + Browseable Blind Vault Catalog */}
+      {benchmark && (
+        <Card>
+          <CardHeader
+            title="3-Way Delivery Benchmark (BrokerForge vs Upwork vs Cursor Solo)"
+            subtitle={`Estimated at $${benchmark.budgetUsd.toLocaleString()} for ${benchmark.domain} (${benchmark.productTier.toUpperCase()}).`}
+          />
+          <div className="space-y-4 p-6">
+            <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+              {benchmark.recommendationSummary}
+            </p>
+            <div className="grid gap-4 md:grid-cols-3">
+              {[benchmark.brokerforge, benchmark.upwork, benchmark.cursorSolo].map((row) => (
+                <div
+                  key={row.platform}
+                  className={cn(
+                    'space-y-2 rounded-2xl border p-4 text-xs',
+                    row.platform === 'brokerforge'
+                      ? 'border-emerald-500/40 bg-emerald-50/30 dark:bg-emerald-950/15'
+                      : 'border-zinc-200 dark:border-zinc-800'
+                  )}
+                >
+                  <div className="flex items-center justify-between font-semibold">
+                    <span>{row.label}</span>
+                    <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                      ${row.estimatedTotalUsd.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-zinc-500">
+                    {row.estimatedTimelineDays}d · {row.buyerManagementHours}h mgmt · QA {row.independentQaScore}/100
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </Card>
+      )}
+
+      <Card>
+        <CardHeader
+          title="Browse Blind Vault Idea Directory"
+          subtitle="Explore vetted domain categories before spending credits on semantic matching or full unlock."
+          action={
+            catalog ? (
+              <Badge tone="slate">{catalog.totalCatalogCount} AVAILABLE IDEAS</Badge>
+            ) : (
+              <LoadingInline />
+            )
+          }
+        />
+        <div className="space-y-5 p-6">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCatalogDomain('all');
+                  setCatalogOffset(0);
+                }}
+                className={cn(
+                  'rounded-xl px-3 py-1.5 text-xs font-medium transition',
+                  catalogDomain === 'all'
+                    ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                    : 'border border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                )}
+              >
+                All ({catalog?.totalCatalogCount ?? 0})
+              </button>
+              {(catalog?.domains ?? []).map((d) => (
+                <button
+                  key={d.domain}
+                  type="button"
+                  onClick={() => {
+                    setCatalogDomain(d.domain);
+                    setCatalogOffset(0);
+                  }}
+                  className={cn(
+                    'rounded-xl px-3 py-1.5 font-mono text-[11px] transition',
+                    catalogDomain === d.domain
+                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                      : 'border border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-400'
+                  )}
+                >
+                  {d.domain} ({d.count})
+                </button>
+              ))}
+            </div>
+
+            <div className="relative min-w-[220px]">
+              <FolderSearch className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-zinc-400" />
+              <input
+                type="text"
+                value={catalogSearch}
+                onChange={(e) => {
+                  setCatalogSearch(e.target.value);
+                  setCatalogOffset(0);
+                }}
+                placeholder="Search blind teasers, tech..."
+                className={cn(FIELD_CLASS, 'pl-8 text-xs')}
+              />
+            </div>
+          </div>
+
+          {catalogLoading && !catalog ? (
+            <LoadingInline label="Loading blind catalog..." />
+          ) : !catalog || catalog.teasers.length === 0 ? (
+            <EmptyState
+              title="No matching ideas in this filter"
+              description="Clear search or select another domain category."
+            />
+          ) : (
+            <>
+              <div className="grid gap-4 md:grid-cols-2">
+                {catalog.teasers.map((m) => (
+                  <div
+                    key={m.ideaId}
+                    className="flex flex-col justify-between space-y-4 rounded-2xl border border-zinc-200/90 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-950/30"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Badge tone="blue">{m.domain.toUpperCase()}</Badge>
+                          <Badge tone="amber">
+                            <Lock className="h-3 w-3" />
+                            REDACTED
+                          </Badge>
+                        </div>
+                        <span className="font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                          Quality {m.fitScore.toFixed(0)}/100
+                        </span>
+                      </div>
+                      <p className="text-[13px] leading-relaxed text-zinc-700 dark:text-zinc-200">
+                        {m.redactedTeaser}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-200/80 pt-3 dark:border-zinc-800/80">
+                      <span className="font-mono text-xs text-zinc-500">
+                        Raw ${m.estimatedRawPriceUsd} · Build ~${m.estimatedBuildBudgetUsd}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={unlockBusyId === m.ideaId}
+                        onClick={() => handleUnlock(m)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"
+                      >
+                        <Unlock className="h-3.5 w-3.5" />
+                        <span>
+                          {unlockBusyId === m.ideaId
+                            ? 'Unlocking...'
+                            : `Unlock (${m.unlockCostCredits} Cr)`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between border-t border-zinc-200/80 pt-4 text-xs dark:border-zinc-800/80">
+                <span className="font-mono text-zinc-500">
+                  Showing {catalog.offset + 1}–
+                  {Math.min(catalog.offset + catalog.teasers.length, catalog.totalCount)} of{' '}
+                  {catalog.totalCount}
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={catalogOffset === 0}
+                    onClick={() => setCatalogOffset((o) => Math.max(0, o - 6))}
+                    className="rounded-xl border border-zinc-200 px-3 py-1.5 disabled:opacity-40 dark:border-zinc-800"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={catalog.offset + catalog.teasers.length >= catalog.totalCount}
+                    onClick={() => setCatalogOffset((o) => o + 6)}
+                    className="rounded-xl border border-zinc-200 px-3 py-1.5 disabled:opacity-40 dark:border-zinc-800"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </Card>
+
       {/* Step 3: Live Build Pipeline Tracker & Crypto Checkout */}
       <Card>
         <CardHeader
@@ -724,6 +1128,15 @@ export default function BuyerDealRoomPage() {
                           Jury Score {activeProject.juryVerificationScore.toFixed(1)}/100
                         </Badge>
                       )}
+                      {isPolishedProduct &&
+                        activeTasks.length > 0 &&
+                        activeProject.status !== 'settled' && (
+                          <Badge tone={polishedReadyToSettle ? 'emerald' : 'amber'}>
+                            {polishedReadyToSettle
+                              ? `${approvedTasksCount}/${totalNonCancelledTasks} packets approved by L1 Jury · Ready to settle`
+                              : `${approvedTasksCount}/${totalNonCancelledTasks} packets approved by L1 Jury — complete Worker & Jury review before settling`}
+                          </Badge>
+                        )}
                     </div>
                     <h3 className="text-lg font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
                       {activeProject.title}
@@ -762,30 +1175,14 @@ export default function BuyerDealRoomPage() {
                         </button>
                       )}
 
-                    <label className="flex items-center gap-2 rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900">
-                      <input
-                        type="checkbox"
-                        checked={useEvm}
-                        onChange={(e) => setUseEvm(e.target.checked)}
-                        className="accent-emerald-600"
-                      />
-                      <span>EVM USDC Escrow</span>
-                    </label>
-
-                    {activeProject.status !== 'settled' && (
+                    {activeProject.status !== 'settled' && activeProject.status !== 'refunded' && (
                       <button
                         type="button"
                         disabled={
                           settleBusy ||
-                          (activeProject.desiredAsset === 'polished_product' &&
-                            activeTasks.length === 0)
+                          (isPolishedProduct && !polishedReadyToSettle)
                         }
-                        title={
-                          activeProject.desiredAsset === 'polished_product' &&
-                          activeTasks.length === 0
-                            ? 'Click "Commission & Decompose Build" before settling a polished product'
-                            : undefined
-                        }
+                        title={settleBlockedReason}
                         onClick={() => handleSettle(activeProject.id)}
                         className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                       >
@@ -801,6 +1198,41 @@ export default function BuyerDealRoomPage() {
                         </span>
                       </button>
                     )}
+
+                    {activeProject.status !== 'settled' &&
+                      activeProject.status !== 'refunded' &&
+                      approvedTasksCount === 0 && (
+                        <button
+                          type="button"
+                          disabled={cancelBusy}
+                          onClick={() => handleCancelProject(activeProject.id)}
+                          className="inline-flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-50/70 px-3.5 py-2.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:bg-rose-950/30 dark:text-rose-300"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span>{cancelBusy ? 'Cancelling...' : 'Cancel & Refund'}</span>
+                        </button>
+                      )}
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={exportBusy}
+                        onClick={() => handleDownloadDeliverables(activeProject.id, 'md')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>IP Pack (.md)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={exportBusy}
+                        onClick={() => handleDownloadDeliverables(activeProject.id, 'json')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>.json</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -935,12 +1367,13 @@ export default function BuyerDealRoomPage() {
                           </div>
 
                           {sub && (
-                            <DisclosurePanel label={`Deliverable (${sub.status})`}>
+                            <DisclosurePanel label={`Deliverable Artifact (${sub.status})`}>
                               <div className="space-y-3 text-xs">
                                 <p className="leading-relaxed text-zinc-600 dark:text-zinc-300">
                                   {sub.summary}
                                 </p>
                                 <HashPill label="Artifact Hash" value={sub.artifactHash} />
+                                <ArtifactFilesViewer artifact={sub.deliverableArtifact} />
                               </div>
                             </DisclosurePanel>
                           )}

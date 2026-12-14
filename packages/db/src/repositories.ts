@@ -3,6 +3,10 @@ import {
   ActorKind,
   ActorPublic,
   ActorRole,
+  BrokerChat,
+  BrokerChatMessage,
+  ChatAttachmentMeta,
+  ChatReference,
   CleanRoomTaskPacket,
   CreditsLedgerEntry,
   DesiredAssetType,
@@ -36,7 +40,7 @@ import {
 } from '@brokerforge/shared';
 import {
   computeSha256Hex,
-  computeTextEmbedding64,
+  computeTextEmbedding128,
   formatPgVector,
   hashApiKey,
   query,
@@ -44,6 +48,8 @@ import {
 } from './client.js';
 import {
   mapActorPublic,
+  mapBrokerChat,
+  mapBrokerChatMessage,
   mapFungibleTask,
   mapJuryVote,
   mapLedgerEntry,
@@ -303,7 +309,7 @@ export const ideasRepo = {
   }): Promise<VaultIdea> {
     const embedding =
       input.embedding ??
-      computeTextEmbedding64(`${input.title} ${input.problemStatement} ${input.fullDescription}`);
+      computeTextEmbedding128(`${input.title} ${input.problemStatement} ${input.fullDescription}`);
     const priorityHash = computeSha256Hex(
       JSON.stringify({
         ideatorId: input.ideatorId,
@@ -360,7 +366,7 @@ export const ideasRepo = {
     limit = 5
   ): Promise<Array<{ idea: VaultIdea; similarity: number }>> {
     const vec =
-      typeof textOrEmbedding === 'string' ? computeTextEmbedding64(textOrEmbedding) : textOrEmbedding;
+      typeof textOrEmbedding === 'string' ? computeTextEmbedding128(textOrEmbedding) : textOrEmbedding;
     const res = await query(
       `SELECT *, (1 - (embedding <=> $1::vector)) AS cosine_similarity
        FROM vault_ideas
@@ -462,6 +468,112 @@ export const ideasRepo = {
         creditsSpent,
         remainingCredits,
       };
+    });
+  },
+
+  async updateByIdeator(
+    id: string,
+    ideatorId: string,
+    patch: {
+      title: string;
+      redactedSummary: string;
+      fullDescription: string;
+      problemStatement: string;
+      domain: string;
+      targetAudience: string;
+      techHints: string[];
+      noveltyScore: number;
+      feasibilityScore: number;
+      semanticUniquenessScore: number;
+      antiSpamPassed: boolean;
+      auditRationale: string;
+      bountyStatus: IdeaBountyStatus;
+      conditionalBountyCredits: number;
+      rawIdeaValuationUsd: number;
+      suggestedBuildBudgetUsd: number;
+      unlockCostCredits: number;
+      embedding: number[];
+    }
+  ): Promise<VaultIdea> {
+    const priorityHash = computeSha256Hex(
+      JSON.stringify({
+        ideatorId,
+        title: patch.title,
+        problemStatement: patch.problemStatement,
+        fullDescription: patch.fullDescription,
+      })
+    );
+    const res = await query(
+      `UPDATE vault_ideas
+       SET title = $3,
+           redacted_summary = $4,
+           full_description = $5,
+           problem_statement = $6,
+           domain = $7,
+           target_audience = $8,
+           tech_hints = $9,
+           novelty_score = $10,
+           feasibility_score = $11,
+           semantic_uniqueness_score = $12,
+           anti_spam_passed = $13,
+           audit_rationale = $14,
+           bounty_status = $15,
+           conditional_bounty_credits = $16,
+           raw_idea_valuation_usd = $17,
+           suggested_build_budget_usd = $18,
+           unlock_cost_credits = $19,
+           priority_hash = $20,
+           embedding = $21::vector,
+           embedding_json = $22::jsonb,
+           updated_at = NOW()
+       WHERE id = $1 AND ideator_id = $2
+       RETURNING *`,
+      [
+        id,
+        ideatorId,
+        patch.title,
+        patch.redactedSummary,
+        patch.fullDescription,
+        patch.problemStatement,
+        patch.domain,
+        patch.targetAudience,
+        patch.techHints,
+        patch.noveltyScore,
+        patch.feasibilityScore,
+        patch.semanticUniquenessScore,
+        patch.antiSpamPassed,
+        patch.auditRationale,
+        patch.bountyStatus,
+        patch.conditionalBountyCredits,
+        patch.rawIdeaValuationUsd,
+        patch.suggestedBuildBudgetUsd,
+        patch.unlockCostCredits,
+        priorityHash,
+        formatPgVector(patch.embedding),
+        JSON.stringify(patch.embedding),
+      ]
+    );
+    if (!res.rows[0]) throw new Error(`Idea not found or unauthorized: ${id}`);
+    return mapVaultIdea(res.rows[0]);
+  },
+
+  async deleteUnclaimedByIdeator(id: string, ideatorId: string): Promise<void> {
+    await withTransaction(async (client) => {
+      const unlockRes = await client.query('SELECT id FROM idea_unlocks WHERE idea_id = $1 LIMIT 1', [
+        id,
+      ]);
+      if (unlockRes.rows.length > 0) {
+        throw new Error('Cannot withdraw an idea already unlocked by a buyer');
+      }
+      const delRes = await client.query(
+        `DELETE FROM vault_ideas
+         WHERE id = $1 AND ideator_id = $2 AND bounty_status NOT IN ('unlocked_by_buyer', 'vault_locked_exclusive')
+         RETURNING id`,
+        [id, ideatorId]
+      );
+      if (!delRes.rows[0]) {
+        throw new Error('Idea cannot be deleted (already unlocked or not owned by ideator)');
+      }
     });
   },
 };
@@ -720,15 +832,39 @@ export const tasksRepo = {
     if (!res.rows[0]) throw new Error(`Task not found: ${taskId}`);
     return mapFungibleTask(res.rows[0]);
   },
+
+  async releaseTask(taskId: string, actorId: string): Promise<CleanRoomTaskPacket> {
+    const res = await query(
+      `UPDATE fungible_tasks
+       SET status = CASE WHEN revision_instructions IS NOT NULL THEN 'revision_requested' ELSE 'open' END,
+           claimed_by_actor_id = NULL,
+           updated_at = NOW()
+       WHERE id = $1 AND claimed_by_actor_id = $2 AND status IN ('claimed', 'revision_requested')
+       RETURNING *`,
+      [taskId, actorId]
+    );
+    if (!res.rows[0]) {
+      throw new Error('Task cannot be released (not claimed by this actor or already in review)');
+    }
+    return sanitizeTaskToCleanRoomPacket(mapFungibleTask(res.rows[0]));
+  },
 };
 
 export const submissionsRepo = {
-  async listPendingJury(): Promise<TaskSubmission[]> {
-    const res = await query(
-      `SELECT * FROM task_submissions
-       WHERE status IN ('submitted', 'in_jury')
-       ORDER BY created_at DESC, id DESC`
-    );
+  async listPendingJury(statusFilter?: string): Promise<TaskSubmission[]> {
+    const res =
+      statusFilter === 'all'
+        ? await query('SELECT * FROM task_submissions ORDER BY created_at DESC, id DESC')
+        : statusFilter && ['submitted', 'in_jury', 'revision_requested', 'approved', 'rejected'].includes(statusFilter)
+          ? await query(
+              'SELECT * FROM task_submissions WHERE status = $1 ORDER BY created_at DESC, id DESC',
+              [statusFilter]
+            )
+          : await query(
+              `SELECT * FROM task_submissions
+               WHERE status IN ('submitted', 'in_jury')
+               ORDER BY created_at DESC, id DESC`
+            );
     return res.rows.map(mapTaskSubmission);
   },
 
@@ -926,6 +1062,18 @@ export const ossRepo = {
     return mapOssTicket(res.rows[0]);
   },
 
+  async releaseTicket(ticketId: string, actorId: string): Promise<OssTicket> {
+    const res = await query(
+      `UPDATE oss_tickets
+       SET status = 'open', claimed_by_actor_id = NULL, updated_at = NOW()
+       WHERE id = $1 AND claimed_by_actor_id = $2 AND status = 'claimed'
+       RETURNING *`,
+      [ticketId, actorId]
+    );
+    if (!res.rows[0]) throw new Error(`OSS ticket ${ticketId} is not claimed by this actor`);
+    return mapOssTicket(res.rows[0]);
+  },
+
   async submitAndMergeTicket(
     ticketId: string,
     actorId: string,
@@ -1022,5 +1170,178 @@ export const provenanceRepo = {
       ]
     );
     return mapProvenanceCertificate(res.rows[0]);
+  },
+};
+
+export const chatsRepo = {
+  async listByActor(actorId: string, searchQuery?: string): Promise<BrokerChat[]> {
+    const q = searchQuery?.trim();
+    const res = q
+      ? await query(
+          `SELECT c.*,
+             (SELECT COUNT(*)::int FROM broker_chat_messages m WHERE m.chat_id = c.id) AS message_count,
+             (SELECT LEFT(m.content, 120) FROM broker_chat_messages m WHERE m.chat_id = c.id ORDER BY m.seq DESC, m.created_at DESC LIMIT 1) AS last_message_preview
+           FROM broker_chats c
+           WHERE c.actor_id = $1
+             AND (
+               c.title ILIKE $2
+               OR EXISTS (
+                 SELECT 1 FROM broker_chat_messages m WHERE m.chat_id = c.id AND m.content ILIKE $2
+               )
+             )
+           ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC`,
+          [actorId, `%${q}%`]
+        )
+      : await query(
+          `SELECT c.*,
+             (SELECT COUNT(*)::int FROM broker_chat_messages m WHERE m.chat_id = c.id) AS message_count,
+             (SELECT LEFT(m.content, 120) FROM broker_chat_messages m WHERE m.chat_id = c.id ORDER BY m.seq DESC, m.created_at DESC LIMIT 1) AS last_message_preview
+           FROM broker_chats c
+           WHERE c.actor_id = $1
+           ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC`,
+          [actorId]
+        );
+    return res.rows.map(mapBrokerChat);
+  },
+
+  async getById(id: string): Promise<BrokerChat | null> {
+    const res = await query(
+      `SELECT c.*,
+         (SELECT COUNT(*)::int FROM broker_chat_messages m WHERE m.chat_id = c.id) AS message_count
+       FROM broker_chats c WHERE c.id = $1`,
+      [id]
+    );
+    return res.rows[0] ? mapBrokerChat(res.rows[0]) : null;
+  },
+
+  async getByShareToken(shareToken: string): Promise<BrokerChat | null> {
+    const res = await query(
+      `SELECT c.*,
+         (SELECT COUNT(*)::int FROM broker_chat_messages m WHERE m.chat_id = c.id) AS message_count
+       FROM broker_chats c WHERE c.share_token = $1`,
+      [shareToken]
+    );
+    return res.rows[0] ? mapBrokerChat(res.rows[0]) : null;
+  },
+
+  async create(input: {
+    id?: string;
+    actorId: string;
+    title: string;
+    pinned?: boolean;
+  }): Promise<BrokerChat> {
+    const res = await query(
+      `INSERT INTO broker_chats (id, actor_id, title, pinned)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4)
+       RETURNING *`,
+      [input.id ?? null, input.actorId, input.title.slice(0, 180) || 'New Broker Thread', Boolean(input.pinned)]
+    );
+    return mapBrokerChat({ ...res.rows[0], message_count: 0 });
+  },
+
+  async update(
+    id: string,
+    patch: { title?: string; pinned?: boolean; shareToken?: string | null }
+  ): Promise<BrokerChat> {
+    const setShare = Object.prototype.hasOwnProperty.call(patch, 'shareToken');
+    const res = await query(
+      `UPDATE broker_chats
+       SET title = COALESCE($2, title),
+           pinned = COALESCE($3, pinned),
+           share_token = CASE WHEN $4 THEN $5 ELSE share_token END,
+           updated_at = NOW()
+       WHERE id = $1
+       RETURNING *`,
+      [
+        id,
+        patch.title !== undefined ? patch.title.slice(0, 180) : null,
+        patch.pinned ?? null,
+        setShare,
+        patch.shareToken ?? null,
+      ]
+    );
+    if (!res.rows[0]) throw new Error(`Chat not found: ${id}`);
+    return mapBrokerChat(res.rows[0]);
+  },
+
+  async delete(id: string): Promise<void> {
+    await query('DELETE FROM broker_chats WHERE id = $1', [id]);
+  },
+
+  async listMessages(chatId: string): Promise<BrokerChatMessage[]> {
+    const res = await query(
+      'SELECT * FROM broker_chat_messages WHERE chat_id = $1 ORDER BY seq ASC, created_at ASC',
+      [chatId]
+    );
+    return res.rows.map(mapBrokerChatMessage);
+  },
+
+  async getMessageById(messageId: string): Promise<BrokerChatMessage | null> {
+    const res = await query('SELECT * FROM broker_chat_messages WHERE id = $1', [messageId]);
+    return res.rows[0] ? mapBrokerChatMessage(res.rows[0]) : null;
+  },
+
+  async appendMessage(input: {
+    id?: string;
+    chatId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    providerUsed?: string | null;
+    intent?: string | null;
+    attachments?: ChatAttachmentMeta[];
+    references?: ChatReference[];
+    payload?: Record<string, unknown>;
+    editedAt?: string | null;
+  }): Promise<BrokerChatMessage> {
+    return withTransaction(async (client) => {
+      const seqRes = await client.query<{ max_seq: number | null }>(
+        'SELECT COALESCE(MAX(seq), 0)::int AS max_seq FROM broker_chat_messages WHERE chat_id = $1',
+        [input.chatId]
+      );
+      const nextSeq = Number(seqRes.rows[0]?.max_seq ?? 0) + 1;
+      const res = await client.query(
+        `INSERT INTO broker_chat_messages (
+          id, chat_id, seq, role, content, provider_used, intent,
+          attachments, references_json, payload, edited_at
+        ) VALUES (
+          COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7,
+          $8::jsonb, $9::jsonb, $10::jsonb, $11
+        ) RETURNING *`,
+        [
+          input.id ?? null,
+          input.chatId,
+          nextSeq,
+          input.role,
+          input.content,
+          input.providerUsed ?? null,
+          input.intent ?? null,
+          JSON.stringify(input.attachments ?? []),
+          JSON.stringify(input.references ?? []),
+          JSON.stringify(input.payload ?? {}),
+          input.editedAt ?? null,
+        ]
+      );
+      await client.query('UPDATE broker_chats SET updated_at = NOW() WHERE id = $1', [input.chatId]);
+      return mapBrokerChatMessage(res.rows[0]);
+    });
+  },
+
+  async truncateFromSeq(chatId: string, fromSeq: number): Promise<void> {
+    await query('DELETE FROM broker_chat_messages WHERE chat_id = $1 AND seq >= $2', [
+      chatId,
+      fromSeq,
+    ]);
+  },
+
+  async setMessageFeedback(
+    messageId: string,
+    feedback: 'up' | 'down' | null
+  ): Promise<BrokerChatMessage> {
+    const res = await query(
+      `UPDATE broker_chat_messages SET feedback = $2 WHERE id = $1 RETURNING *`,
+      [messageId, feedback]
+    );
+    if (!res.rows[0]) throw new Error(`Chat message not found: ${messageId}`);
+    return mapBrokerChatMessage(res.rows[0]);
   },
 };

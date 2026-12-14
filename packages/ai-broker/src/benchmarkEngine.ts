@@ -5,11 +5,40 @@ import {
   ComparisonBenchmarkSchema,
   LLMRouterInterface,
 } from '@brokerforge/shared';
+import { z } from 'zod';
+
+export interface BenchmarkPlatformMetrics {
+  sampleProjects: number;
+  avgProjectBudgetUsd: number;
+  avgTaskBountyUsd: number;
+  avgJuryScore: number;
+  avgTasksPerProject: number;
+}
 
 export interface BenchmarkOptions {
   router?: LLMRouterInterface;
   useLlmSummary?: boolean;
+  platformMetrics?: BenchmarkPlatformMetrics;
 }
+
+const LlmBenchmarkRefinementSchema = z.object({
+  recommendationSummary: z.string().min(30).max(1000),
+  brokerforgeTradeoffNote: z.string().min(10).max(280).optional(),
+  upworkAdjustments: z
+    .object({
+      estimatedTimelineDays: z.number().min(3).max(180).optional(),
+      buyerManagementHours: z.number().min(2).max(200).optional(),
+      tradeoffNote: z.string().min(10).max(280).optional(),
+    })
+    .optional(),
+  cursorAdjustments: z
+    .object({
+      estimatedTimelineDays: z.number().min(3).max(180).optional(),
+      buyerManagementHours: z.number().min(4).max(400).optional(),
+      tradeoffNote: z.string().min(10).max(280).optional(),
+    })
+    .optional(),
+});
 
 interface DomainRates {
   devHourly: number;
@@ -138,8 +167,36 @@ export async function generateComparisonBenchmark(
     },
   }[tier];
 
+  // Ground BrokerForge estimates in live DB platformMetrics when available
+  const metrics = options.platformMetrics;
+  const hasLiveMetrics = Boolean(metrics && metrics.sampleProjects > 0);
+  let bfQaScore = tierSpec.bfQaScore;
+  let bfDays = tierSpec.bfDays;
+
+  if (metrics && metrics.sampleProjects > 0) {
+    if (metrics.avgJuryScore > 0) {
+      const weight = Math.min(0.75, metrics.sampleProjects / (metrics.sampleProjects + 2));
+      bfQaScore = Math.round(
+        Math.max(50, Math.min(99, tierSpec.bfQaScore * (1 - weight) + metrics.avgJuryScore * weight))
+      );
+    }
+    if (metrics.avgTasksPerProject > 0) {
+      const taskScale = Math.max(0.75, Math.min(1.4, metrics.avgTasksPerProject / 4));
+      bfDays = Math.max(1, Math.round(tierSpec.bfDays * taskScale));
+    }
+  }
+
   // BrokerForge itemized breakdown summing strictly to exact buyer budgetUsd
   const isMicroBudget = budgetUsd < 750;
+  const liveBountyNote =
+    metrics && metrics.sampleProjects > 0 && metrics.avgTaskBountyUsd > 0
+      ? ` (live DB avg task bounty $${Math.round(metrics.avgTaskBountyUsd)} across ~${metrics.avgTasksPerProject.toFixed(1)} packets/project)`
+      : '';
+  const liveJuryNote =
+    metrics && metrics.sampleProjects > 0 && metrics.avgJuryScore > 0
+      ? ` (live DB avg jury score ${metrics.avgJuryScore.toFixed(1)}/100 across ${metrics.sampleProjects} project(s))`
+      : '';
+
   const bfLineItems = allocateExactBudget(budgetUsd, [
     {
       item: 'Idea Vault Blind Match, Uniqueness Audit & Priority Hash',
@@ -151,9 +208,11 @@ export async function generateComparisonBenchmark(
         ? 'Clean-Room Build Packets (AI Employee + L2/L3 Review)'
         : 'Tiered Clean-Room Build Packets (L3-L5 Human / External Agent)',
       share: 42,
-      notes: isMicroBudget
-        ? 'Smaller budget routes simple modules to AI Employees to protect quality'
-        : 'Fungible I/O-isolated engineering packets with pre-announced USDC bounties',
+      notes:
+        (isMicroBudget
+          ? 'Smaller budget routes simple modules to AI Employees to protect quality'
+          : 'Fungible I/O-isolated engineering packets with pre-announced USDC bounties') +
+        liveBountyNote,
     },
     {
       item: 'Automated QA & Telemetry Analytics AI Employees',
@@ -163,7 +222,8 @@ export async function generateComparisonBenchmark(
     {
       item: 'L1 Multi-Juror Consensus & Sandbox Verification Pool',
       share: 10,
-      notes: 'Outlier-weighted 3-juror review + automated AI revision ticket loop',
+      notes:
+        'Outlier-weighted 3-juror review + automated AI revision ticket loop' + liveJuryNote,
     },
     {
       item: 'Clean-Room GTM Positioning, Landing Copy & Launch Kit',
@@ -181,14 +241,19 @@ export async function generateComparisonBenchmark(
     platform: 'brokerforge',
     label: 'BrokerForge (AI Broker + Clean-Room Workers + L1 Jury)',
     estimatedTotalUsd: budgetUsd,
-    estimatedTimelineDays: tierSpec.bfDays,
+    estimatedTimelineDays: bfDays,
     buyerManagementHours: tierSpec.bfMgmtHours,
-    independentQaScore: tierSpec.bfQaScore,
+    independentQaScore: bfQaScore,
     includesIdeationVault: true,
     includesAnalyticsAndGtm: true,
     includesIpProvenance: true,
     lineItems: bfLineItems,
     risksAndTradeoffs: [
+      ...(hasLiveMetrics && metrics
+        ? [
+            `Grounded in ${metrics.sampleProjects} live BrokerForge DB project(s) averaging $${Math.round(metrics.avgProjectBudgetUsd)} budget, $${Math.round(metrics.avgTaskBountyUsd)} task bounty, and ${metrics.avgJuryScore.toFixed(1)}/100 jury score.`,
+          ]
+        : []),
       isMicroBudget
         ? `At $${budgetUsd}, core build packets lean heavily on internal AI Employees rather than L4-L5 human specialists.`
         : 'Requires clear upfront goal alignment during AI discovery before packets lock into clean-room execution.',
@@ -290,18 +355,28 @@ export async function generateComparisonBenchmark(
     ],
   };
 
-  let recommendationSummary = `For a $${budgetUsd} ${domain} ${tier.toUpperCase()} budget: BrokerForge delivers a turnkey vetted-idea + clean-room build + independent L1 QA jury + analytics/GTM + on-chain provenance bundle inside your exact $${budgetUsd} cap in ~${tierSpec.bfDays} days (~${tierSpec.bfMgmtHours}h of your time). Upwork estimates ~$${upTotal} across separate Dev/QA/GTM hires plus ${tierSpec.upMgmtHours}h of buyer coordination, while Cursor/ChatGPT solo costs only ~$${cursorTotal} in subscriptions but requires ~${tierSpec.cursorHours}h of solo engineering with no independent QA jury or GTM package.`;
+  const liveMetricsClause =
+    hasLiveMetrics && metrics
+      ? ` Grounded in ${metrics.sampleProjects} live platform project(s) (avg budget $${Math.round(metrics.avgProjectBudgetUsd)}, avg jury score ${metrics.avgJuryScore.toFixed(1)}/100).`
+      : '';
 
-  if (options.useLlmSummary && options.router) {
+  let recommendationSummary = `For a $${budgetUsd} ${domain} ${tier.toUpperCase()} budget: BrokerForge delivers a turnkey vetted-idea + clean-room build + independent L1 QA jury + analytics/GTM + on-chain provenance bundle inside your exact $${budgetUsd} cap in ~${bfDays} days (~${tierSpec.bfMgmtHours}h of your time).${liveMetricsClause} Upwork estimates ~$${upTotal} across separate Dev/QA/GTM hires plus ${tierSpec.upMgmtHours}h of buyer coordination, while Cursor/ChatGPT solo costs only ~$${cursorTotal} in subscriptions but requires ~${tierSpec.cursorHours}h of solo engineering with no independent QA jury or GTM package.`;
+
+  if (options.router && options.useLlmSummary !== false) {
     try {
-      const llmRes = await options.router.routeAndGenerate({
+      const llmRes = await options.router.routeAndGenerateStructured({
+        schemaName: 'BenchmarkComparisonRefinement',
+        schema: LlmBenchmarkRefinementSchema,
         temperature: 0.25,
-        maxTokens: 280,
+        maxTokens: 600,
         messages: [
           {
             role: 'system',
-            content:
-              'Write a balanced, honest 2-3 sentence executive comparison summary referencing the exact numbers provided without hype.',
+            content: [
+              'You are a pragmatic technical procurement analyst comparing BrokerForge, Upwork, and Cursor/ChatGPT Solo.',
+              'Refine the market comparison notes and write a balanced, honest 2-3 sentence executive recommendationSummary referencing the exact numbers provided without hype.',
+              'Only provide optional numeric adjustments for Upwork or Cursor if domain complexity warrants them; preserve exact budget realism.',
+            ].join(' '),
           },
           {
             role: 'user',
@@ -309,6 +384,7 @@ export async function generateComparisonBenchmark(
               budgetUsd,
               domain,
               tier,
+              livePlatformMetrics: hasLiveMetrics ? metrics : null,
               brokerforge: {
                 totalUsd: brokerforge.estimatedTotalUsd,
                 days: brokerforge.estimatedTimelineDays,
@@ -331,11 +407,50 @@ export async function generateComparisonBenchmark(
           },
         ],
       });
-      if (llmRes.text.trim().length >= 30) {
-        recommendationSummary = llmRes.text.trim();
+
+      const refined = llmRes.data;
+      if (refined.recommendationSummary.trim().length >= 30) {
+        recommendationSummary = refined.recommendationSummary.trim();
+      }
+      if (refined.brokerforgeTradeoffNote) {
+        brokerforge.risksAndTradeoffs.push(refined.brokerforgeTradeoffNote.trim());
+      }
+      if (refined.upworkAdjustments) {
+        if (typeof refined.upworkAdjustments.estimatedTimelineDays === 'number') {
+          upwork.estimatedTimelineDays = Math.max(
+            brokerforge.estimatedTimelineDays + 1,
+            Math.round(refined.upworkAdjustments.estimatedTimelineDays)
+          );
+        }
+        if (typeof refined.upworkAdjustments.buyerManagementHours === 'number') {
+          upwork.buyerManagementHours = Math.max(
+            brokerforge.buyerManagementHours + 2,
+            Math.round(refined.upworkAdjustments.buyerManagementHours)
+          );
+        }
+        if (refined.upworkAdjustments.tradeoffNote) {
+          upwork.risksAndTradeoffs.push(refined.upworkAdjustments.tradeoffNote.trim());
+        }
+      }
+      if (refined.cursorAdjustments) {
+        if (typeof refined.cursorAdjustments.estimatedTimelineDays === 'number') {
+          cursorSolo.estimatedTimelineDays = Math.max(
+            brokerforge.estimatedTimelineDays + 1,
+            Math.round(refined.cursorAdjustments.estimatedTimelineDays)
+          );
+        }
+        if (typeof refined.cursorAdjustments.buyerManagementHours === 'number') {
+          cursorSolo.buyerManagementHours = Math.max(
+            brokerforge.buyerManagementHours + 5,
+            Math.round(refined.cursorAdjustments.buyerManagementHours)
+          );
+        }
+        if (refined.cursorAdjustments.tradeoffNote) {
+          cursorSolo.risksAndTradeoffs.push(refined.cursorAdjustments.tradeoffNote.trim());
+        }
       }
     } catch {
-      // Keep crisp deterministic summary if LLM fails/rate-limits
+      // Keep crisp DB-grounded deterministic comparison if LLM fails/rate-limits
     }
   }
 
